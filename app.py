@@ -421,7 +421,6 @@ def migrate_data(data):
         if gf.get("id") and gf["id"] not in seen_g:
             seen_g.add(gf["id"]); unique_g.append(gf)
     data["gold_funds"] = unique_g
-    # پاکسازی جفت‌های مصنوعی که منابعشان دیگر وجود ندارد
     valid_ids = {f"asset:{a['id']}" for a in data["assets"]}
     valid_ids |= {f"gold:{g['id']}" for g in data["gold_funds"]}
     if data.get("usd_rates"):
@@ -510,6 +509,21 @@ def compute_asset_value(asset, usd_rate):
         usd = value
     return value, usd, rec
 
+def compute_gold_fund_value(fund, usd_rate):
+    """ارزش فعلی صندوق بر اساس آخرین رکورد دارای فیلد quantity."""
+    records = fund.get("records", [])
+    recs_with_qty = [r for r in records
+                     if "quantity" in r and float(r.get("unit_price", 0) or 0) > 0]
+    if not recs_with_qty:
+        return 0, 0, None
+    latest = max(recs_with_qty, key=lambda r: r.get("date_gregorian", ""))
+    qty = float(latest.get("quantity", 0) or 0)
+    if qty <= 0:
+        return 0, 0, latest
+    value_irr = qty * float(latest["unit_price"])
+    value_usd = (value_irr / usd_rate) if (usd_rate and usd_rate > 0) else 0
+    return value_irr, value_usd, latest
+
 def currency_label(cur): return "ریال" if cur == "IRR" else "دلار"
 
 def get_version(key):
@@ -537,10 +551,14 @@ def sync_usd_rates_to_gold_funds(data):
 
 def build_portfolio_timeline(data):
     assets = data.get("assets", [])
+    gold_funds = data.get("gold_funds", [])
     usd_rates = sorted(data.get("usd_rates", []), key=lambda x: x.get("created_at", ""))
     all_dates = set()
     for a in assets:
         for r in a.get("records", []):
+            if r.get("date_gregorian"): all_dates.add(r["date_gregorian"][:10])
+    for f in gold_funds:
+        for r in f.get("records", []):
             if r.get("date_gregorian"): all_dates.add(r["date_gregorian"][:10])
     for r in usd_rates:
         if r.get("created_at"): all_dates.add(r["created_at"][:10])
@@ -563,6 +581,18 @@ def build_portfolio_timeline(data):
             else:
                 t_usd += val
                 if rate_at and rate_at > 0: t_irr += val * rate_at
+        # 🆕 صندوق‌های طلا (فقط رکوردهای دارای quantity)
+        for f in gold_funds:
+            recs = [r for r in f.get("records", [])
+                    if "quantity" in r and r.get("date_gregorian", "")[:10] <= d
+                    and float(r.get("unit_price", 0) or 0) > 0]
+            if not recs: continue
+            latest = max(recs, key=lambda r: r.get("date_gregorian", ""))
+            qty = float(latest.get("quantity", 0) or 0)
+            if qty <= 0: continue
+            val = qty * float(latest["unit_price"])
+            t_irr += val
+            if rate_at and rate_at > 0: t_usd += val / rate_at
         try:
             dt = datetime.fromisoformat(d + "T00:00:00")
             jd = jdatetime.datetime.fromgregorian(datetime=dt).strftime("%Y/%m/%d")
@@ -745,8 +775,6 @@ def render_monthly_returns_page(data):
         "خط بنفش روی نمودار، درصد رشد یا افت کل سبد را در همان ماه نشان می‌دهد."
     )
     _dark = get_settings(data)["dark_mode"]
-
-    # ---- سال‌های موجود ----
     all_dates = []
     for asset in data.get("assets", []):
         for record in asset.get("records", []):
@@ -797,8 +825,6 @@ def render_monthly_returns_page(data):
         st.info("برای این بازه، بازده قابل محاسبه‌ای وجود ندارد.")
         return
 
-    # ---- محاسبه بازده ماهانه سبد (وزنی بر پایه ارزش ابتدای ماه) ----
-    # portfolio_return% = Σ profit_irr / Σ (start_price_irr × start_quantity) × 100
     portfolio_values = []
     for m_idx in range(len(month_labels)):
         total_profit = 0.0
@@ -814,7 +840,6 @@ def render_monthly_returns_page(data):
         else:
             portfolio_values.append(None)
 
-    # ---- نمودار میله‌ای + خط بازده سبد ----
     fig = go.Figure()
     for name, values in plot_data.items():
         y_vals = [v["return_pct"] if v is not None else 0 for v in values]
@@ -856,7 +881,6 @@ def render_monthly_returns_page(data):
     )
     st.plotly_chart(fig, use_container_width=True)
 
-    # ---- جدول ماهانه ----
     st.subheader("📋 جدول بازده ماهانه")
     df_table = pd.DataFrame({"ماه": month_labels})
     for name, values in plot_data.items():
@@ -868,7 +892,6 @@ def render_monthly_returns_page(data):
     ]
     render_html_table(df_table, dark=_dark)
 
-    # ---- خلاصه بازه ----
     st.subheader("📊 خلاصه بازده در بازه انتخابی")
     summary_rows = []
     for name, values in plot_data.items():
@@ -907,7 +930,6 @@ def render_monthly_returns_page(data):
 
 # ================== 🔀 جفت ارز مصنوعی ==================
 def get_synthetic_instruments(data):
-    """لیست ابزارهای دارای تاریخچه برای ساخت جفت مصنوعی."""
     instruments = []
     for asset in data.get("assets", []):
         records = [row for row in asset.get("records", []) if float(row.get("unit_price", 0) or 0) > 0]
@@ -946,7 +968,6 @@ def get_synthetic_instruments(data):
 
 
 def _price_history(data, instrument_id):
-    """سری زمانی قیمت یک ابزار به ریال — مرتب‌شده بر اساس تاریخ."""
     kind, _, raw_id = instrument_id.partition(":")
     rows = []
     if instrument_id == "usd":
@@ -974,7 +995,6 @@ def _price_history(data, instrument_id):
 
 
 def _price_on(history, date_str):
-    """آخرین قیمت موجود تا تاریخ مشخص."""
     value = None
     for date, price in history:
         if date <= date_str:
@@ -985,7 +1005,6 @@ def _price_on(history, date_str):
 
 
 def build_pair_series(data, left_id, right_id):
-    """ساخت DataFrame با نسبت، شاخص‌های نرمال‌شده و شاخص دلار مرجع."""
     left = _price_history(data, left_id)
     right = _price_history(data, right_id)
     dates = sorted({date for date, _ in left} | {date for date, _ in right})
@@ -1009,7 +1028,6 @@ def build_pair_series(data, left_id, right_id):
     frame["right_index"] = frame["right"] / base["right"] * 100
     frame["ratio_index"] = frame["ratio"] / base["ratio"] * 100
 
-    # 🆕 شاخص دلار به عنوان خط مرجع (پایه = ۱۰۰ در اولین نرخ موجود)
     usd_history = _price_history(data, "usd")
     if usd_history:
         usd_base = usd_history[0][1]
@@ -1106,7 +1124,6 @@ def render_synthetic_page(data, dark):
                       help="نرخ دلار ثبت نشده است")
         c4.metric("تعداد نقاط", f"{len(frame):,}")
 
-        # ---------- نمودار نسبت ----------
         fig = go.Figure()
         fig.add_trace(go.Scatter(
             x=frame["label"], y=frame["ratio"], mode="lines+markers",
@@ -1116,7 +1133,6 @@ def render_synthetic_page(data, dark):
         _apply_chart_style(fig, dark, height=400)
         st.plotly_chart(fig, use_container_width=True)
 
-        # ---------- نمودار مقایسه‌ای + شاخص دلار ----------
         fig2 = go.Figure()
         fig2.add_trace(go.Scatter(
             x=frame["label"], y=frame["left_index"], mode="lines+markers",
@@ -1136,7 +1152,6 @@ def render_synthetic_page(data, dark):
         _apply_chart_style(fig2, dark, height=380)
         st.plotly_chart(fig2, use_container_width=True)
 
-        # ---------- تحلیل شاخص دلار ----------
         if has_usd:
             last_ratio_change = frame["ratio_index"].iloc[-1] - 100
             last_usd_change = frame["usd_index"].iloc[-1] - 100
@@ -1144,7 +1159,6 @@ def render_synthetic_page(data, dark):
                 f"📊 تغییر نسبت مصنوعی: **{last_ratio_change:+.2f}٪** | "
                 f"💵 تغییر شاخص دلار: **{last_usd_change:+.2f}٪**"
             )
-            # اگر دلار زیاد حرکت کرده ولی نسبت تقریباً ثابت مانده ← حرکت هر دو ابزار ناشی از دلار بوده
             if abs(last_usd_change) > 5 and abs(last_ratio_change) < 3:
                 direction = "رشد" if last_usd_change > 0 else "افت"
                 st.info(
@@ -1161,7 +1175,6 @@ def render_synthetic_page(data, dark):
             elif abs(last_ratio_change) < 1 and abs(last_usd_change) < 1:
                 st.caption("⚪ هر دو شاخص در بازه مورد بررسی تقریباً ثابت مانده‌اند.")
 
-        # ---------- جدول ----------
         table_cols = ["label", "left", "right", "ratio", "ratio_index"]
         table_names = ["تاریخ", left_label, right_label, "نسبت", "شاخص نسبت"]
         if has_usd:
@@ -1579,7 +1592,9 @@ def render_settings_page(data):
 if selected == "overview":
     st.header("📊 نمای کلی دارایی‌ها")
     rate, _ = get_current_usd_rate(data)
-    if not assets: st.info("هنوز دارایی‌ای ثبت نشده.")
+    gold_funds = data.get("gold_funds", [])
+    if not assets and not gold_funds:
+        st.info("هنوز دارایی‌ای ثبت نشده.")
     else:
         rows = []; total_usd = 0.0
         for a in assets:
@@ -1588,10 +1603,23 @@ if selected == "overview":
             rows.append({"دارایی": f"{asset_overview_emoji(a)} {a['name']}", "ارز": currency_label(a["currency"]),
                          "تعداد": rec["quantity"] if rec else 0, "قیمت واحد": rec["unit_price"] if rec else 0,
                          "ارزش": value, "معادل_دلاری": usd_val, "آخرین_تاریخ": rec["date_jalali"] if rec else "—"})
+        # 🆕 صندوق‌های طلا به عنوان دارایی
+        for f in gold_funds:
+            value_irr, value_usd, latest = compute_gold_fund_value(f, rate)
+            if value_usd: total_usd += value_usd
+            rows.append({
+                "دارایی": f"{f.get('icon', '🥇')} {f['name']}",
+                "ارز": "ریال",
+                "تعداد": float(latest.get("quantity", 0) or 0) if latest else 0,
+                "قیمت واحد": float(latest["unit_price"]) if latest else 0,
+                "ارزش": value_irr if value_irr else None,
+                "معادل_دلاری": value_usd if value_usd else None,
+                "آخرین_تاریخ": latest.get("date_jalali", "—") if latest else "—",
+            })
         df = pd.DataFrame(rows)
         c1, c2, c3 = st.columns(3)
         c1.metric("💰 کل ارزش (دلاری)", f"${total_usd:,.2f}")
-        c2.metric("📁 دارایی‌ها", len(assets))
+        c2.metric("📁 دارایی‌ها", len(assets) + len(gold_funds))
         c3.metric("💵 نرخ دلار", f"{rate:,.0f} ریال" if rate else "ثبت نشده")
         st.subheader("🥧 ترکیب")
         pie_df = df.dropna(subset=["معادل_دلاری"]); pie_df = pie_df[pie_df["معادل_دلاری"] > 0]
@@ -1683,7 +1711,6 @@ elif selected == "journal":
                 c4.write(f"{fmt_num(value)} {currency_label(a['currency'])}" if value else "—")
                 if c5.button("🗑️", key=f"del_asset_{a['id']}"):
                     data["assets"] = [x for x in data["assets"] if x["id"] != a["id"]]
-                    # 🆕 پاک‌سازی جفت‌های مصنوعی مرتبط
                     _cleanup_synthetic_pairs(data, {f"asset:{a['id']}"})
                     st.session_state.data = data; save_all(data)
                     st.session_state.pending_nav = "overview"; st.rerun()
@@ -1736,7 +1763,6 @@ elif selected == "usd":
                     st.session_state[f"edit_open_rate_{r['id']}"] = not st.session_state.get(f"edit_open_rate_{r['id']}", False)
                 if c6.button("🗑️", key=f"delrate_{r['id']}"):
                     data["usd_rates"] = [x for x in data["usd_rates"] if x["id"] != r["id"]]
-                    # 🆕 اگر آخرین نرخ حذف شد و دیگر نرخی نماند، جفت‌های «usd» پاک شوند
                     if not data["usd_rates"]:
                         _cleanup_synthetic_pairs(data, {"usd"})
                     _u, _m = sync_usd_rates_to_gold_funds(data)
@@ -1809,6 +1835,20 @@ elif selected == "gold":
         for fund in gold_funds:
             st.markdown(f"### {fund.get('icon', '🥇')} {fund['name']}")
             records = fund.get("records", [])
+
+            # 🆕 نمایش هولدینگ فعلی (اگر مقدار ثبت شده باشد)
+            _has_qty = any("quantity" in r for r in records)
+            if _has_qty:
+                _v_irr, _v_usd, _latest_q = compute_gold_fund_value(fund, usd_rate_current)
+                _q_display = float(_latest_q.get("quantity", 0) or 0) if _latest_q else 0
+                st.markdown("**🏦 هولدینگ فعلی**")
+                h1, h2, h3 = st.columns(3)
+                h1.metric("📦 تعداد واحد", f"{_q_display:,.4f}")
+                h2.metric("💰 ارزش ریالی", f"{_v_irr:,.0f} ریال")
+                h3.metric("💵 ارزش دلاری", f"${_v_usd:,.2f}" if _v_usd else "—")
+            else:
+                st.info("💡 برای اینکه این صندوق به عنوان دارایی در نظر گرفته شود، "
+                        "مقدار (تعداد واحد) را در یک رکورد ثبت کنید.")
 
             _trap = dollar_trap_analysis(fund, days=30)
             if _trap and _trap["gap"] > 10:
@@ -1898,15 +1938,27 @@ elif selected == "gold":
                     st.warning("⚠️ ابتدا نرخ دلار را در صفحه «💵 دلار» ثبت کنید.")
                 else:
                     st.caption(f"نرخ دلار فعلی: **{usd_rate_current:,.0f} ریال** ({usd_rate_date})")
-                    cg1, cg2, cg3 = st.columns([2, 2, 2])
+                    _last_qty = 0.0
+                    for _r in sorted(records, key=lambda x: x.get("date_gregorian", ""), reverse=True):
+                        if "quantity" in _r:
+                            _last_qty = float(_r.get("quantity", 0) or 0)
+                            break
+                    cg1, cg2, cg3, cg4 = st.columns([2, 1.6, 2, 2])
                     g_date = cg1.text_input("تاریخ (شمسی)", value=today_jalali_str(), key=f"gdate_{fund['id']}")
-                    g_price = cg2.number_input("قیمت واحد (ریال)", min_value=0.0, format="%.0f", step=1000.0, key=f"gprice_{fund['id']}")
-                    g_ounce = cg3.number_input("انس طلا (دلار)", min_value=0.0, format="%.2f", step=1.0, value=2000.0, key=f"gounce_{fund['id']}")
+                    g_qty = cg2.number_input("مقدار (تعداد واحد)", min_value=0.0, format="%.4f",
+                                             value=_last_qty, step=1.0, key=f"gqty_{fund['id']}",
+                                             help="تعداد واحدهای موجود — برای اینکه به‌عنوان دارایی حساب شود")
+                    g_price = cg3.number_input("قیمت واحد (ریال)", min_value=0.0, format="%.0f", step=1000.0, key=f"gprice_{fund['id']}")
+                    g_ounce = cg4.number_input("انس طلا (دلار)", min_value=0.0, format="%.2f", step=1.0, value=2000.0, key=f"gounce_{fund['id']}")
                     g_note = st.text_input("توضیح (اختیاری)", key=f"gnote_{fund['id']}")
                     if g_price > 0 and g_ounce > 0:
                         units_needed = (g_ounce * usd_rate_current) / g_price
                         usd_equiv = g_price / usd_rate_current if usd_rate_current > 0 else 0
-                        st.success(f"📊 **واحد برای ۱ انس:** {units_needed:,.0f} واحد | **معادل دلاری:** ${usd_equiv:.4f}")
+                        st.success(f"📊 **واحد برای ۱ انس:** {units_needed:,.0f} واحد | **معادل دلاری واحد:** ${usd_equiv:.4f}")
+                        if g_qty > 0:
+                            total_val = g_qty * g_price
+                            total_usd = total_val / usd_rate_current if usd_rate_current > 0 else 0
+                            st.info(f"🏦 **هولدینگ:** {g_qty:,.4f} واحد = **{total_val:,.0f} ریال** (~${total_usd:,.2f})")
                     if st.button("💾 ثبت رکورد", key=f"gsave_{fund['id']}", use_container_width=True):
                         jd = parse_jalali(g_date)
                         if jd is None:
@@ -1918,12 +1970,14 @@ elif selected == "gold":
                             fund.setdefault("records", []).append({
                                 "id": _short_id(), "date_gregorian": giso,
                                 "date_jalali": jd.strftime("%Y/%m/%d"),
+                                "quantity": g_qty,
                                 "unit_price": g_price, "ounce_price_usd": g_ounce,
                                 "usd_rate_used": usd_rate_current, "note": g_note.strip()})
                             sync_usd_rates_to_gold_funds(data)
                             st.session_state.data = data
                             save_all(data)
-                            for k in [f"gdate_{fund['id']}", f"gprice_{fund['id']}", f"gounce_{fund['id']}", f"gnote_{fund['id']}"]:
+                            for k in [f"gdate_{fund['id']}", f"gprice_{fund['id']}",
+                                      f"gounce_{fund['id']}", f"gnote_{fund['id']}"]:
                                 st.session_state.pop(k, None)
                             st.rerun()
 
@@ -1963,62 +2017,66 @@ elif selected == "gold":
 
             if records and analytics:
                 st.markdown("**📋 تاریخچه رکوردها**")
-                hc = st.columns([2, 1.6, 1.6, 1.8, 1.8, 1.6, 1.6, 0.7, 0.7])
+                hc = st.columns([1.7, 1.3, 1.5, 1.6, 1.3, 1.3, 1.3, 1.3, 0.6, 0.6])
                 hc[0].caption("**تاریخ**")
-                hc[1].caption("**قیمت واحد**")
-                hc[2].caption("**دلاری**")
-                hc[3].caption("**انس**")
-                hc[4].caption("**دلار**")
-                hc[5].caption("**واحد/انس**")
-                hc[6].caption("**بازده دلاری**")
-                hc[7].caption("**✏️**")
-                hc[8].caption("**🗑️**")
+                hc[1].caption("**تعداد**")
+                hc[2].caption("**قیمت واحد**")
+                hc[3].caption("**ارزش**")
+                hc[4].caption("**انس**")
+                hc[5].caption("**دلار**")
+                hc[6].caption("**واحد/انس**")
+                hc[7].caption("**بازده دلاری**")
+                hc[8].caption("**✏️**")
+                hc[9].caption("**🗑️**")
                 st.divider()
 
                 for a in list(reversed(analytics)):
                     r = a["record"]
-                    usd_eq = a["usd_equivalent"]
                     usd_ret = a["usd_return_pct"]
                     ounce_ch = a["ounce_change_pct"]
                     usd_ch = a["usd_change_pct"]
+                    _qty = float(r.get("quantity", 0) or 0)
+                    _has_qty_field = "quantity" in r
+                    _val = (_qty * float(r["unit_price"])) if _has_qty_field else None
 
                     units_for_ounce = 0
                     if r.get("unit_price", 0) > 0 and r.get("usd_rate_used", 0) > 0:
                         units_for_ounce = (r["ounce_price_usd"] * r["usd_rate_used"]) / r["unit_price"]
 
-                    rc = st.columns([2, 1.6, 1.6, 1.8, 1.8, 1.6, 1.6, 0.7, 0.7])
+                    rc = st.columns([1.7, 1.3, 1.5, 1.6, 1.3, 1.3, 1.3, 1.3, 0.6, 0.6])
                     rc[0].markdown(f"📅 {r['date_jalali']}")
-                    rc[1].markdown(f"{r['unit_price']:,.0f}")
-                    rc[2].markdown(f"${usd_eq:,.4f}" if usd_eq else "—")
+                    rc[1].markdown(f"**{_qty:,.4f}**" if _has_qty_field else "—")
+                    rc[2].markdown(f"{r['unit_price']:,.0f}")
+                    rc[3].markdown(f"**{_val:,.0f}**" if _val else "—")
 
                     ounce_base = f"${r['ounce_price_usd']:,.0f}"
                     if ounce_ch is not None and abs(ounce_ch) >= 0.05:
                         color = "#10b981" if ounce_ch > 0 else "#ef4444"
                         arrow = "↑" if ounce_ch > 0 else "↓"
-                        rc[3].markdown(f'{ounce_base} <span style="color:{color};font-size:0.85em;">{arrow}{abs(ounce_ch):.1f}%</span>', unsafe_allow_html=True)
+                        rc[4].markdown(f'{ounce_base} <span style="color:{color};font-size:0.85em;">{arrow}{abs(ounce_ch):.1f}%</span>', unsafe_allow_html=True)
                     else:
-                        rc[3].markdown(ounce_base)
+                        rc[4].markdown(ounce_base)
 
                     usd_base = f"{r.get('usd_rate_used', 0):,.0f}"
                     if usd_ch is not None and abs(usd_ch) >= 0.05:
                         color = "#10b981" if usd_ch > 0 else "#ef4444"
                         arrow = "↑" if usd_ch > 0 else "↓"
-                        rc[4].markdown(f'{usd_base} <span style="color:{color};font-size:0.85em;">{arrow}{abs(usd_ch):.1f}%</span>', unsafe_allow_html=True)
+                        rc[5].markdown(f'{usd_base} <span style="color:{color};font-size:0.85em;">{arrow}{abs(usd_ch):.1f}%</span>', unsafe_allow_html=True)
                     else:
-                        rc[4].markdown(usd_base)
+                        rc[5].markdown(usd_base)
 
-                    rc[5].markdown(f"**{units_for_ounce:,.0f}**" if units_for_ounce else "—")
+                    rc[6].markdown(f"**{units_for_ounce:,.0f}**" if units_for_ounce else "—")
 
                     if usd_ret is not None and abs(usd_ret) >= 0.05:
                         color = "#10b981" if usd_ret > 0 else "#ef4444"
                         arrow = "↑" if usd_ret > 0 else "↓"
-                        rc[6].markdown(f'<span style="color:{color};font-weight:700;">{arrow}{abs(usd_ret):.1f}%</span>', unsafe_allow_html=True)
+                        rc[7].markdown(f'<span style="color:{color};font-weight:700;">{arrow}{abs(usd_ret):.1f}%</span>', unsafe_allow_html=True)
                     else:
-                        rc[6].markdown("—")
+                        rc[7].markdown("—")
 
-                    if rc[7].button("✏️", key=f"edit_btn_gold_{fund['id']}_{r['id']}"):
+                    if rc[8].button("✏️", key=f"edit_btn_gold_{fund['id']}_{r['id']}"):
                         st.session_state[f"edit_open_gold_{r['id']}"] = not st.session_state.get(f"edit_open_gold_{r['id']}", False)
-                    if rc[8].button("🗑️", key=f"del_gold_rec_{fund['id']}_{r['id']}"):
+                    if rc[9].button("🗑️", key=f"del_gold_rec_{fund['id']}_{r['id']}"):
                         fund["records"] = [x for x in fund["records"] if x["id"] != r["id"]]
                         st.session_state.data = data
                         save_all(data)
@@ -2028,16 +2086,28 @@ elif selected == "gold":
                         gvk = f"v_gold_rec_{r['id']}"
                         gfk = f"edit_gold_rec_{r['id']}_v{get_version(gvk)}"
                         with st.form(gfk):
-                            ec1, ec2, ec3 = st.columns([2, 2, 2])
+                            ec1, ec2, ec3, ec4 = st.columns([2, 1.6, 2, 2])
                             er_date = ec1.text_input("تاریخ", value=r["date_jalali"], key=f"g_ed_date_{r['id']}")
-                            er_price = ec2.number_input("قیمت واحد", value=float(r["unit_price"]), min_value=0.0, format="%.0f", step=1000.0, key=f"g_ed_price_{r['id']}")
-                            er_ounce = ec3.number_input("انس (دلار)", value=float(r["ounce_price_usd"]), min_value=0.0, format="%.2f", step=1.0, key=f"g_ed_ounce_{r['id']}")
-                            ec4, ec5 = st.columns([2, 3])
-                            er_rate = ec4.number_input("نرخ دلار", value=float(r.get("usd_rate_used", 0)), min_value=0.0, format="%.0f", step=1000.0, key=f"g_ed_rate_{r['id']}")
-                            er_note = ec5.text_input("توضیح", value=r.get("note", ""), key=f"g_ed_note_{r['id']}")
+                            er_qty = ec2.number_input("مقدار", value=float(r.get("quantity", 0) or 0),
+                                                     min_value=0.0, format="%.4f", step=1.0,
+                                                     key=f"g_ed_qty_{r['id']}")
+                            er_price = ec3.number_input("قیمت واحد", value=float(r["unit_price"]),
+                                                       min_value=0.0, format="%.0f", step=1000.0,
+                                                       key=f"g_ed_price_{r['id']}")
+                            er_ounce = ec4.number_input("انس (دلار)", value=float(r["ounce_price_usd"]),
+                                                       min_value=0.0, format="%.2f", step=1.0,
+                                                       key=f"g_ed_ounce_{r['id']}")
+                            ec5, ec6 = st.columns([2, 3])
+                            er_rate = ec5.number_input("نرخ دلار", value=float(r.get("usd_rate_used", 0)),
+                                                      min_value=0.0, format="%.0f", step=1000.0,
+                                                      key=f"g_ed_rate_{r['id']}")
+                            er_note = ec6.text_input("توضیح", value=r.get("note", ""),
+                                                    key=f"g_ed_note_{r['id']}")
                             if er_price > 0 and er_ounce > 0 and er_rate > 0:
                                 new_u = (er_ounce * er_rate) / er_price
                                 st.info(f"📊 واحد برای ۱ انس: **{new_u:,.0f}** واحد")
+                            if er_qty > 0 and er_price > 0:
+                                st.info(f"🏦 ارزش: **{er_qty * er_price:,.0f} ریال**")
                             if st.form_submit_button("💾 ذخیره", use_container_width=True):
                                 jd = parse_jalali(er_date)
                                 if jd and er_price > 0 and er_ounce > 0 and er_rate > 0:
@@ -2045,270 +2115,129 @@ elif selected == "gold":
                                     giso = jalali_to_gregorian_iso(jd, tp)
                                     for i, x in enumerate(fund["records"]):
                                         if x["id"] == r["id"]:
-                                            fund["records"][i] = {"id": r["id"], "date_gregorian": giso,
-                                                                  "date_jalali": jd.strftime("%Y/%m/%d"),
-                                                                  "unit_price": er_price, "ounce_price_usd": er_ounce,
-                                                                  "usd_rate_used": er_rate, "note": er_note.strip()}
+                                            fund["records"][i] = {
+                                                "id": r["id"], "date_gregorian": giso,
+                                                "date_jalali": jd.strftime("%Y/%m/%d"),
+                                                "quantity": er_qty,
+                                                "unit_price": er_price,
+                                                "ounce_price_usd": er_ounce,
+                                                "usd_rate_used": er_rate,
+                                                "note": er_note.strip()}
                                             break
                                     st.session_state.data = data
                                     st.session_state[f"edit_open_gold_{r['id']}"] = False
                                     bump_version(gvk)
                                     save_all(data)
                                     st.rerun()
-                                else:
-                                    st.error("مقادیر معتبر وارد کنید.")
-                    st.divider()
 
-            with st.expander(f"⚠️ حذف صندوق {fund['name']}"):
-                _fi = next((i for i, x in enumerate(data["gold_funds"]) if x["id"] == fund["id"]), 0)
-                confirm = st.checkbox("مطمئنم", key=f"confirm_del_gold_{fund['id']}_{_fi}")
-                if st.button("🗑️ حذف صندوق", disabled=not confirm, key=f"del_gold_fund_{fund['id']}_{_fi}", use_container_width=True):
+            with st.expander("🗑️ حذف کل صندوق"):
+                if st.button("حذف صندوق", key=f"del_fund_{fund['id']}", use_container_width=True):
                     data["gold_funds"] = [x for x in data["gold_funds"] if x["id"] != fund["id"]]
-                    # 🆕 پاک‌سازی جفت‌های مصنوعی مرتبط
                     _cleanup_synthetic_pairs(data, {f"gold:{fund['id']}"})
                     st.session_state.data = data
                     save_all(data)
                     st.rerun()
-            st.divider()
 
-# ================== 🔀 صفحه جفت مصنوعی ==================
+# ================== جفت مصنوعی ==================
 elif selected == "synthetic":
     render_synthetic_page(data, _dark)
 
-# ================== 📅 صفحه بازده ماهانه ==================
+# ================== بازده ماهانه ==================
 elif selected == "monthly":
     render_monthly_returns_page(data)
 
-# ================== صفحه تنظیمات ==================
+# ================== تنظیمات ==================
 elif selected == "settings":
     render_settings_page(data)
 
-# ================== صفحه دارایی اختصاصی ==================
+# ================== دارایی‌های اختصاصی ==================
 elif selected.startswith("asset_"):
-    aid = selected.replace("asset_", "")
-    asset = next((a for a in assets if a["id"] == aid), None)
-    if asset is None:
-        st.error("یافت نشد.")
+    asset_id = selected.replace("asset_", "", 1)
+    asset = next((a for a in assets if a["id"] == asset_id), None)
+    if not asset:
+        st.error("دارایی یافت نشد.")
     else:
+        st.header(f"{asset_overview_emoji(asset)} {asset['name']}")
         rate, _ = get_current_usd_rate(data)
-        value, usd_val, rec = compute_asset_value(asset, rate)
-        st.markdown(f'<h1 style="text-align:right;"><i class="fa-solid {asset_icon(asset)}" style="color:{asset_color(asset)};"></i> {asset["name"]}</h1>', unsafe_allow_html=True)
-        st.caption(f"ارز: **{currency_label(asset['currency'])}** | ایجاد: {asset.get('created_at_jalali', '—')}")
-
-        avk = f"v_asset_{asset['id']}"
-        afk = f"edit_asset_{asset['id']}_v{get_version(avk)}"
-        with st.expander("⚙️ ویرایش نام و ارز"):
-            with st.form(afk):
-                ac1, ac2 = st.columns([3, 2])
-                new_name = ac1.text_input("نام", value=asset["name"])
-                new_cur = ac2.selectbox("ارز", ["IRR", "USD"], index=0 if asset["currency"] == "IRR" else 1,
-                                       format_func=lambda x: "ریال" if x == "IRR" else "دلار")
-                if st.form_submit_button("💾 ذخیره", use_container_width=True):
-                    if new_name.strip():
-                        for i, a in enumerate(data["assets"]):
-                            if a["id"] == asset["id"]:
-                                data["assets"][i]["name"] = new_name.strip()
-                                data["assets"][i]["currency"] = new_cur
-                                break
-                        st.session_state.data = data
-                        bump_version(avk)
-                        save_all(data)
-                        st.rerun()
-
+        value, usd_val, latest = compute_asset_value(asset, rate)
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("📦 تعداد", fmt_num(rec["quantity"]) if rec else "—")
-        c2.metric("💲 قیمت هر واحد", f"{fmt_num(rec['unit_price'])} {currency_label(asset['currency'])}" if rec else "—")
-        c3.metric("💰 ارزش کل", f"{fmt_num(value)} {currency_label(asset['currency'])}" if rec else "—")
-        c4.metric("💵 ارزش دلاری", f"${usd_val:,.2f}" if usd_val is not None else "—")
+        c1.metric("💰 ارزش", f"{fmt_num(value)} {currency_label(asset['currency'])}" if value else "—")
+        c2.metric("💵 معادل دلاری", f"${usd_val:,.2f}" if usd_val else "—")
+        c3.metric("📅 آخرین بروز", latest["date_jalali"] if latest else "—")
+        c4.metric("📋 تعداد رکورد", len(asset.get("records", [])))
 
         with st.container(border=True):
-            st.subheader("➕ ثبت رکورد روزانه")
-            with st.form(f"add_record_{asset['id']}", clear_on_submit=True):
-                c1, c2, c3, c4 = st.columns([2, 2, 2, 3])
-                dtext = c1.text_input("تاریخ", value=today_jalali_str())
-                qty = c2.number_input("تعداد", min_value=0.0, format="%.4f", step=1.0)
-                price = c3.number_input(f"قیمت هر واحد ({currency_label(asset['currency'])})", min_value=0.0, format="%.2f", step=1000.0)
-                note = c4.text_input("توضیح")
-                if st.form_submit_button("💾 ثبت", use_container_width=True):
-                    jd = parse_jalali(dtext)
-                    if jd and qty > 0 and price > 0:
-                        giso = jalali_to_gregorian_iso(jd, datetime.now().strftime("%H:%M"))
-                        asset.setdefault("records", []).append({
-                            "id": _short_id(), "date_gregorian": giso,
-                            "date_jalali": jd.strftime("%Y/%m/%d"),
-                            "quantity": qty, "unit_price": price, "note": note.strip()})
+            st.subheader("➕ ثبت رکورد جدید")
+            if rate is None:
+                st.warning("⚠️ ابتدا نرخ دلار را در صفحه «💵 دلار» ثبت کنید.")
+            else:
+                with st.form(f"add_record_{asset['id']}", clear_on_submit=True):
+                    rc1, rc2, rc3, rc4 = st.columns([2, 2, 2, 3])
+                    r_date = rc1.text_input("تاریخ (شمسی)", value=today_jalali_str())
+                    r_qty = rc2.number_input("تعداد", min_value=0.0, format="%.4f", step=1.0)
+                    r_price = rc3.number_input("قیمت واحد", min_value=0.0, format="%.2f", step=1000.0)
+                    r_note = rc4.text_input("توضیح")
+                    if st.form_submit_button("💾 ثبت", use_container_width=True):
+                        jd = parse_jalali(r_date)
+                        if jd and r_qty > 0 and r_price > 0:
+                            giso = jalali_to_gregorian_iso(jd, datetime.now().strftime("%H:%M"))
+                            asset.setdefault("records", []).append({
+                                "id": _short_id(), "date_gregorian": giso,
+                                "date_jalali": jd.strftime("%Y/%m/%d"),
+                                "quantity": r_qty, "unit_price": r_price,
+                                "note": r_note.strip()})
+                            st.session_state.data = data
+                            save_all(data)
+                            st.rerun()
+                        else:
+                            st.error("تاریخ معتبر و مقادیر > 0 لازم است.")
+
+        records = asset.get("records", [])
+        if records:
+            st.subheader("📋 تاریخچه رکوردها")
+            sorted_recs = sorted(records, key=lambda x: x.get("date_gregorian", ""), reverse=True)
+            for rec in sorted_recs:
+                with st.container(border=True):
+                    c1, c2, c3, c4, c5, c6 = st.columns([2, 2, 2, 3, 1, 1])
+                    c1.markdown(f"📅 {rec['date_jalali']}")
+                    c2.markdown(f"**{rec['quantity']:,.4f}**")
+                    c3.markdown(f"{rec['unit_price']:,.0f}")
+                    c4.caption(f"ارزش: {rec['quantity']*rec['unit_price']:,.0f} {currency_label(asset['currency'])}")
+                    if c5.button("✏️", key=f"edit_btn_asset_{asset['id']}_{rec['id']}"):
+                        st.session_state[f"edit_open_asset_{rec['id']}"] = not st.session_state.get(f"edit_open_asset_{rec['id']}", False)
+                    if c6.button("🗑️", key=f"del_asset_rec_{asset['id']}_{rec['id']}"):
+                        asset["records"] = [x for x in asset["records"] if x["id"] != rec["id"]]
                         st.session_state.data = data
                         save_all(data)
                         st.rerun()
-                    else:
-                        st.error("مقادیر معتبر وارد کنید.")
-
-        records = sorted(asset.get("records", []), key=lambda r: r.get("date_gregorian", ""))
-
-        if len(records) >= 2:
-            st.subheader("📈 روند ارزش کل")
-            st.caption("⚠️ این نمودار ارزش کل را نشان می‌دهد (تعداد × قیمت) — با خرید/فروش شما بالا/پایین می‌رود")
-            chart_rows = [{"تاریخ": r["date_jalali"], "ارزش": r["quantity"] * r["unit_price"]} for r in records]
-            cdf = pd.DataFrame(chart_rows)
-            fig = px.line(cdf, x="تاریخ", y="ارزش", markers=True,
-                         labels={"تاریخ": "تاریخ", "ارزش": currency_label(asset['currency'])})
-            fig.update_layout(font=dict(family="Vazirmatn, Tahoma", size=13, color="#e6edf3" if _dark else "#1f2937"),
-                             margin=dict(t=20, b=20),
-                             paper_bgcolor="rgba(0,0,0,0)" if _dark else "white",
-                             plot_bgcolor="rgba(0,0,0,0)" if _dark else "white")
-            st.plotly_chart(fig, use_container_width=True)
-
-        if len(records) >= 2:
-            usd_rates_sorted = sorted(data.get("usd_rates", []), key=lambda x: x.get("created_at", ""))
-            comp_rows = []
-            for r in records:
-                rec_date = r.get("date_gregorian", "")[:10]
-                rate_at = None
-                for ur in usd_rates_sorted:
-                    if ur.get("created_at", "")[:10] <= rec_date:
-                        rate_at = ur["rate"]
-                    else:
-                        break
-                if rate_at is None or rate_at <= 0:
-                    continue
-                unit_price_native = r["unit_price"]
-                if asset["currency"] == "IRR":
-                    unit_price_irr = unit_price_native
-                    unit_price_usd = unit_price_native / rate_at
-                else:
-                    unit_price_usd = unit_price_native
-                    unit_price_irr = unit_price_native * rate_at
-                comp_rows.append({
-                    "date_jalali": r["date_jalali"],
-                    "record": r,
-                    "unit_price_irr": unit_price_irr,
-                    "unit_price_usd": unit_price_usd,
-                    "usd_rate": rate_at,
-                    "quantity": r["quantity"],
-                    "unit_price_native": unit_price_native
-                })
-
-            if len(comp_rows) >= 2:
-                base_irr = comp_rows[0]["unit_price_irr"]
-                base_usd = comp_rows[0]["unit_price_usd"]
-                base_rate = comp_rows[0]["usd_rate"]
-
-                dates = [row["date_jalali"] for row in comp_rows]
-                irr_index = [(row["unit_price_irr"] / base_irr) * 100 for row in comp_rows]
-                usd_index = [(row["unit_price_usd"] / base_usd) * 100 for row in comp_rows]
-                rate_index = [(row["usd_rate"] / base_rate) * 100 for row in comp_rows]
-
-                st.subheader("📈 نمودار مقایسه‌ای «قیمت هر واحد» (نرمال‌شده به ۱۰۰)")
-                st.caption("🔵 قیمت هر واحد به ریال | 🟢 قیمت هر واحد به دلار | 🟠 نرخ دلار (مرجع) — مستقل از تعداد سهام شما")
-
-                fig_cmp = go.Figure()
-                fig_cmp.add_trace(go.Scatter(x=dates, y=irr_index, mode="lines+markers", name="قیمت واحد (ریال)",
-                                             line=dict(color="#3b82f6", width=3), marker=dict(size=7)))
-                fig_cmp.add_trace(go.Scatter(x=dates, y=usd_index, mode="lines+markers", name="قیمت واحد (دلار)",
-                                             line=dict(color="#10b981", width=3), marker=dict(size=7)))
-                fig_cmp.add_trace(go.Scatter(x=dates, y=rate_index, mode="lines+markers", name="نرخ دلار",
-                                             line=dict(color="#f59e0b", width=2, dash="dot"), marker=dict(size=6)))
-                fig_cmp.update_layout(
-                    font=dict(family="Vazirmatn, Tahoma", size=13, color="#e6edf3" if _dark else "#1f2937"),
-                    yaxis=dict(title="شاخص قیمت هر واحد (پایه=۱۰۰)", tickformat=".0f"),
-                    xaxis=dict(title="تاریخ"), margin=dict(t=30, b=20),
-                    hovermode="x unified",
-                    paper_bgcolor="rgba(0,0,0,0)" if _dark else "white",
-                    plot_bgcolor="rgba(0,0,0,0)" if _dark else "white",
-                    legend=dict(orientation="h", yanchor="bottom", y=-0.25, xanchor="center", x=0.5))
-                st.plotly_chart(fig_cmp, use_container_width=True)
-
-                last_irr = irr_index[-1]
-                last_usd = usd_index[-1]
-                last_rate = rate_index[-1]
-                if last_irr > 105 and last_usd < 95:
-                    st.error(f"🔴 **تله دلار:** قیمت هر واحد به ریال {last_irr-100:+.1f}% رشد ولی به دلار {last_usd-100:+.1f}% افت. نرخ دلار {last_rate-100:+.1f}% رشد کرده — رشد ریالی فقط از دلار بوده.")
-                elif last_usd > 105:
-                    st.success(f"🟢 **سود دلاری واقعی:** قیمت هر واحد به دلار {last_usd-100:+.1f}% رشد (نرخ دلار {last_rate-100:+.1f}%).")
-                elif last_usd < 95:
-                    st.warning(f"🟡 **ضرر دلاری:** قیمت هر واحد به دلار {last_usd-100:+.1f}% افت کرده (نرخ دلار {last_rate-100:+.1f}%).")
-                else:
-                    st.info(f"⚪ قیمت هر واحد به دلار {last_usd-100:+.1f}% — تعادل نسبی.")
-
-                st.subheader("📋 تاریخچه رکوردها")
-                hc = st.columns([1.8, 1.4, 1.6, 1.6, 1.6, 1.6, 0.7, 0.7])
-                hc[0].caption("**تاریخ**")
-                hc[1].caption("**تعداد**")
-                hc[2].caption("**قیمت واحد (ریال)**")
-                hc[3].caption("**قیمت واحد (دلار)**")
-                hc[4].caption("**نرخ دلار**")
-                hc[5].caption("**بازده دلاری**")
-                hc[6].caption("**✏️**")
-                hc[7].caption("**🗑️**")
-                st.divider()
-
-                for row in reversed(comp_rows):
-                    r = row["record"]
-                    usd_return = (row["unit_price_usd"] / base_usd - 1) * 100 if base_usd else 0
-                    irr_disp = f"{row['unit_price_irr']:,.0f} ریال"
-                    usd_disp = f"${row['unit_price_usd']:,.4f}"
-
-                    rc = st.columns([1.8, 1.4, 1.6, 1.6, 1.6, 1.6, 0.7, 0.7])
-                    rc[0].markdown(f"📅 {row['date_jalali']}")
-                    rc[1].markdown(f"{row['quantity']:,.2f}")
-                    rc[2].markdown(irr_disp)
-                    rc[3].markdown(usd_disp)
-                    rc[4].markdown(f"{row['usd_rate']:,.0f}")
-
-                    if abs(usd_return) >= 0.05:
-                        color = "#10b981" if usd_return > 0 else "#ef4444"
-                        arrow = "↑" if usd_return > 0 else "↓"
-                        rc[5].markdown(
-                            f'<span style="color:{color};font-weight:700;">{arrow}{abs(usd_return):.1f}%</span>',
-                            unsafe_allow_html=True)
-                    else:
-                        rc[5].markdown("—")
-
-                    if rc[6].button("✏️", key=f"edit_btn_rec_{r['id']}"):
-                        st.session_state[f"edit_open_rec_{r['id']}"] = not st.session_state.get(f"edit_open_rec_{r['id']}", False)
-                    if rc[7].button("🗑️", key=f"del_rec_{r['id']}"):
-                        asset["records"] = [x for x in asset["records"] if x["id"] != r["id"]]
-                        st.session_state.data = data
-                        save_all(data)
-                        st.rerun()
-
-                    if st.session_state.get(f"edit_open_rec_{r['id']}", False):
-                        rvk = f"v_rec_{r['id']}"
-                        rfk = f"edit_rec_{r['id']}_v{get_version(rvk)}"
-                        with st.form(rfk):
-                            ec1, ec2, ec3 = st.columns([2, 2, 2])
-                            ed_date = ec1.text_input("تاریخ", value=r["date_jalali"])
-                            ed_qty = ec2.number_input("تعداد", value=float(r["quantity"]), min_value=0.0, format="%.4f", step=1.0)
-                            ed_price = ec3.number_input("قیمت هر واحد", value=float(r["unit_price"]), min_value=0.0, format="%.2f", step=1000.0)
-                            ed_note = st.text_input("توضیح", value=r.get("note", ""))
+                    if st.session_state.get(f"edit_open_asset_{rec['id']}", False):
+                        avk = f"v_asset_rec_{rec['id']}"
+                        afk = f"edit_asset_rec_{rec['id']}_v{get_version(avk)}"
+                        with st.form(afk):
+                            ec1, ec2, ec3, ec4 = st.columns([2, 2, 2, 3])
+                            er_date = ec1.text_input("تاریخ", value=rec["date_jalali"], key=f"a_ed_date_{rec['id']}")
+                            er_qty = ec2.number_input("تعداد", value=float(rec["quantity"]), min_value=0.0,
+                                                     format="%.4f", step=1.0, key=f"a_ed_qty_{rec['id']}")
+                            er_price = ec3.number_input("قیمت واحد", value=float(rec["unit_price"]),
+                                                       min_value=0.0, format="%.2f", step=1000.0,
+                                                       key=f"a_ed_price_{rec['id']}")
+                            er_note = ec4.text_input("توضیح", value=rec.get("note", ""),
+                                                    key=f"a_ed_note_{rec['id']}")
                             if st.form_submit_button("💾 ذخیره", use_container_width=True):
-                                jd = parse_jalali(ed_date)
-                                if jd and ed_qty > 0 and ed_price > 0:
-                                    tp = r["date_gregorian"][11:16] if len(r.get("date_gregorian", "")) >= 16 else "00:00"
+                                jd = parse_jalali(er_date)
+                                if jd and er_qty > 0 and er_price > 0:
+                                    tp = rec["date_gregorian"][11:16] if len(rec.get("date_gregorian", "")) >= 16 else "00:00"
                                     giso = jalali_to_gregorian_iso(jd, tp)
-                                    for k, x in enumerate(asset["records"]):
-                                        if x["id"] == r["id"]:
-                                            asset["records"][k] = {"id": r["id"], "date_gregorian": giso,
-                                                                  "date_jalali": jd.strftime("%Y/%m/%d"),
-                                                                  "quantity": ed_qty, "unit_price": ed_price, "note": ed_note.strip()}
+                                    for i, x in enumerate(asset["records"]):
+                                        if x["id"] == rec["id"]:
+                                            asset["records"][i] = {
+                                                "id": rec["id"], "date_gregorian": giso,
+                                                "date_jalali": jd.strftime("%Y/%m/%d"),
+                                                "quantity": er_qty, "unit_price": er_price,
+                                                "note": er_note.strip()}
                                             break
                                     st.session_state.data = data
-                                    st.session_state[f"edit_open_rec_{r['id']}"] = False
-                                    bump_version(rvk)
+                                    st.session_state[f"edit_open_asset_{rec['id']}"] = False
+                                    bump_version(avk)
                                     save_all(data)
                                     st.rerun()
-                    st.divider()
-            else:
-                st.info("برای نمودار مقایسه‌ای، حداقل دو رکورد با نرخ دلار موجود لازم است.")
-
-        st.divider()
-        with st.expander("⚠️ حذف کل دارایی"):
-            _idx = next((i for i, x in enumerate(data["assets"]) if x["id"] == asset["id"]), 0)
-            ok = st.checkbox("مطمئنم", key=f"confirm_del_{asset['id']}_{_idx}")
-            if st.button("🗑️ حذف", disabled=not ok, key=f"del_btn_{asset['id']}_{_idx}"):
-                data["assets"] = [x for x in data["assets"] if x["id"] != asset["id"]]
-                _cleanup_synthetic_pairs(data, {f"asset:{asset['id']}"})
-                st.session_state.data = data
-                save_all(data)
-                st.session_state.pending_nav = "overview"
-                st.rerun()
