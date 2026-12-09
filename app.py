@@ -2200,27 +2200,63 @@ elif selected.startswith("asset_"):
                         else:
                             st.error("تاریخ معتبر و مقادیر > 0 لازم است.")
 
-        records = asset.get("records", [])
+                records = asset.get("records", [])
         if len(records) >= 2:
             st.subheader("📈 نمودار مقایسه‌ای (نرمال‌شده به ۱۰۰)")
+            st.caption("مقایسه قیمت به ریال و معادل دلاری آن — همان چیزی که در صندوق طلا می‌بینید. "
+                       "اگر خط دلاری زیر خط ریالی حرکت کند، رشد قیمت فقط ناشی از رشد دلار بوده است.")
+
             _sorted_chart = sorted(records, key=lambda x: x.get("date_gregorian", ""))
-            _base = _sorted_chart[0]
-            _base_qty = float(_base.get("quantity", 0) or 0)
-            _base_price = float(_base.get("unit_price", 0) or 0)
-            _base_val = _base_qty * _base_price
-            if _base_qty > 0 and _base_price > 0 and _base_val > 0:
-                _dates = [r["date_jalali"] for r in _sorted_chart]
-                _qty_idx = [(float(r.get("quantity", 0) or 0) / _base_qty) * 100 for r in _sorted_chart]
-                _price_idx = [(float(r.get("unit_price", 0) or 0) / _base_price) * 100 for r in _sorted_chart]
-                _val_idx = [((float(r.get("quantity", 0) or 0) * float(r.get("unit_price", 0) or 0)) / _base_val) * 100 for r in _sorted_chart]
+            _valid_rows = []
+            for _r in _sorted_chart:
+                _unit = float(_r.get("unit_price", 0) or 0)
+                if _unit <= 0:
+                    continue
+                _date = _r.get("date_gregorian", "")[:10]
+                _rate_at_date = _rate_at(data, _date) if _date else rate
+
+                if asset["currency"] == "IRR":
+                    _irr_price = _unit
+                    _usd_price = (_unit / _rate_at_date) if (_rate_at_date and _rate_at_date > 0) else None
+                else:
+                    _usd_price = _unit
+                    _irr_price = (_unit * _rate_at_date) if (_rate_at_date and _rate_at_date > 0) else None
+
+                _valid_rows.append({
+                    "record": _r,
+                    "irr_price": _irr_price,
+                    "usd_price": _usd_price,
+                })
+
+            _first_valid = None
+            for _v in _valid_rows:
+                if _v["irr_price"] and _v["usd_price"]:
+                    _first_valid = _v
+                    break
+
+            if _first_valid is not None:
+                _dates = [_v["record"]["date_jalali"] for _v in _valid_rows]
+                _irr_idx = [
+                    (_v["irr_price"] / _first_valid["irr_price"]) * 100
+                    if _v["irr_price"] else None
+                    for _v in _valid_rows
+                ]
+                _usd_idx = [
+                    (_v["usd_price"] / _first_valid["usd_price"]) * 100
+                    if _v["usd_price"] else None
+                    for _v in _valid_rows
+                ]
 
                 _fig = go.Figure()
-                _fig.add_trace(go.Scatter(x=_dates, y=_price_idx, mode="lines+markers", name="قیمت واحد",
-                                          line=dict(color="#3b82f6", width=3), marker=dict(size=7)))
-                _fig.add_trace(go.Scatter(x=_dates, y=_qty_idx, mode="lines+markers", name="تعداد",
-                                          line=dict(color="#8b5cf6", width=3), marker=dict(size=7)))
-                _fig.add_trace(go.Scatter(x=_dates, y=_val_idx, mode="lines+markers", name="ارزش کل",
-                                          line=dict(color="#10b981", width=3), marker=dict(size=7)))
+                _fig.add_trace(go.Scatter(
+                    x=_dates, y=_irr_idx, mode="lines+markers", name="قیمت ریالی",
+                    line=dict(color="#3b82f6", width=3), marker=dict(size=7),
+                    connectgaps=False))
+                _fig.add_trace(go.Scatter(
+                    x=_dates, y=_usd_idx, mode="lines+markers", name="💵 قیمت دلاری",
+                    line=dict(color="#10b981", width=3), marker=dict(size=7),
+                    connectgaps=False))
+
                 _fig.update_layout(
                     font=dict(family="Vazirmatn, Tahoma", size=13, color="#e6edf3" if _dark else "#1f2937"),
                     yaxis=dict(title="شاخص (پایه=۱۰۰)", tickformat=".0f"),
@@ -2231,17 +2267,23 @@ elif selected.startswith("asset_"):
                     legend=dict(orientation="h", yanchor="bottom", y=-0.25, xanchor="center", x=0.5))
                 st.plotly_chart(_fig, use_container_width=True)
 
-                _lq, _lp, _lv = _qty_idx[-1], _price_idx[-1], _val_idx[-1]
-                _m1, _m2, _m3 = st.columns(3)
-                _m1.metric("📊 تغییر قیمت واحد", f"{_lp - 100:+.2f}%")
-                _m2.metric("📦 تغییر تعداد", f"{_lq - 100:+.2f}%")
-                _m3.metric("💰 تغییر ارزش کل", f"{_lv - 100:+.2f}%")
+                _last_irr = _irr_idx[-1] if _irr_idx[-1] is not None else 100
+                _last_usd = _usd_idx[-1] if _usd_idx[-1] is not None else 100
+                _mm1, _mm2 = st.columns(2)
+                _mm1.metric("📊 تغییر قیمت ریالی", f"{_last_irr - 100:+.2f}%")
+                _mm2.metric("💵 تغییر قیمت دلاری", f"{_last_usd - 100:+.2f}%")
 
-                if _lv > 105 and _lp < 95:
-                    st.warning(f"⚠️ ارزش کل {_lv-100:+.1f}% رشد کرده ولی قیمت واحد {_lp-100:+.1f}% افت داشته — رشد ارزش ناشی از افزایش تعداد است، نه عملکرد قیمتی.")
-                elif _lp > 105 and _lq < 95:
-                    st.info(f"💡 قیمت واحد {_lp-100:+.1f}% رشد داشته — عملکرد مثبت قیمتی.")
+                if _last_irr > 105 and _last_usd < 95:
+                    st.error(f"🔴 **تله دلار:** ریالی {_last_irr-100:+.1f}% رشد داشته ولی دلاری {_last_usd-100:+.1f}% افت — رشد ریالی فقط ناشی از رشد دلار بوده، نه عملکرد ذاتی دارایی.")
+                elif _last_usd > 105:
+                    st.success(f"🟢 **سود دلاری واقعی:** {_last_usd-100:+.1f}% — دارایی در برابر دلار هم رشد کرده.")
+                elif _last_usd < 95 and _last_irr > 100:
+                    st.info(f"💡 رشد ریالی ظاهری ناشی از رشد دلار بوده — معادل دلاری {_last_usd-100:+.1f}% تغییر کرده.")
+                elif abs(_last_irr - 100) < 1 and abs(_last_usd - 100) < 1:
+                    st.caption("⚪ قیمت در بازه مورد بررسی تقریباً ثابت مانده است.")
 
+        if records:
+            st.subheader("📋 تاریخچه رکوردها")
         if records:
             st.subheader("📋 تاریخچه رکوردها")
             sorted_recs = sorted(records, key=lambda x: x.get("date_gregorian", ""), reverse=True)
