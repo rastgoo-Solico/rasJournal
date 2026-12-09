@@ -161,12 +161,20 @@ def jalali_to_gregorian_iso(jdate, time_str="00:00"):
     g = jdate.togregorian()
     return f"{g.strftime('%Y-%m-%d')}T{time_str}:00"
 
-def fmt_num(x):
+def fmt_num(x, max_dec=4):
+    """قالب‌بندی عدد با جداکننده هزارگان و بدون صفرهای اضافی انتهایی."""
     try:
         f = float(x)
-        return f"{int(f):,}" if f == int(f) else f"{f:,.2f}"
+        if f == int(f):
+            return f"{int(f):,}"
+        s = f"{f:,.{max_dec}f}".rstrip('0').rstrip('.')
+        return s
     except Exception:
         return str(x)
+
+def fmt_qty(x):
+    """نمایش مقادیر/تعداد بدون .0000 — حداکثر ۴ رقم اعشار."""
+    return fmt_num(x, max_dec=4)
 
 def _compact_json(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
@@ -1618,7 +1626,7 @@ if selected == "overview":
             })
         df = pd.DataFrame(rows)
         c1, c2, c3 = st.columns(3)
-        c1.metric("💰 کل ارزش (دلاری)", f"${total_usd:,.2f}")
+        c1.metric("💰 کل ارزش (دلاری)", f"${fmt_num(total_usd, max_dec=2)}")
         c2.metric("📁 دارایی‌ها", len(assets) + len(gold_funds))
         c3.metric("💵 نرخ دلار", f"{rate:,.0f} ریال" if rate else "ثبت نشده")
         st.subheader("🥧 ترکیب")
@@ -1657,7 +1665,7 @@ if selected == "overview":
         disp["تعداد"] = disp["تعداد"].apply(fmt_num)
         disp["قیمت واحد"] = disp.apply(lambda r: f"{fmt_num(r['قیمت واحد'])} {r['ارز']}" if r['قیمت واحد'] else "—", axis=1)
         disp["ارزش"] = disp.apply(lambda r: f"{fmt_num(r['ارزش'])} {r['ارز']}" if r['ارزش'] else "—", axis=1)
-        disp["معادل_دلاری"] = disp["معادل_دلاری"].apply(lambda x: f"${x:,.2f}" if pd.notna(x) else "—")
+                disp["معادل_دلاری"] = disp["معادل_دلاری"].apply(lambda x: f"${fmt_num(x, max_dec=2)}" if pd.notna(x) else "—")
         disp = disp[["دارایی", "تعداد", "قیمت واحد", "ارزش", "معادل_دلاری", "آخرین_تاریخ"]]
         disp.columns = ["دارایی", "تعداد", "قیمت واحد", "ارزش", "معادل دلاری", "آخرین بروزرسانی"]
         render_html_table(disp, dark=_dark)
@@ -1680,8 +1688,10 @@ elif selected == "journal":
             init_color = st.color_picker("رنگ آیکون", value="#3b82f6", key="new_asset_color")
             st.markdown("**📝 رکورد اولیه (اختیاری)**")
             c6, c7, c8 = st.columns([2, 2, 3])
-            q0 = c6.number_input("تعداد", min_value=0.0, format="%.4f", step=1.0)
-            p0 = c7.number_input("قیمت واحد", min_value=0.0, format="%.2f", step=1000.0)
+                        q0 = c6.number_input("تعداد", min_value=0.0, format="%.10g", step=1.0)
+            _p0_fmt = "%.0f" if cur == "IRR" else "%.4f"
+            _p0_step = 1000.0 if cur == "IRR" else 1.0
+            p0 = c7.number_input("قیمت واحد", min_value=0.0, format=_p0_fmt, step=_p0_step)
             note0 = c8.text_input("توضیح")
             if st.form_submit_button("💾 ایجاد", use_container_width=True):
                 if not name.strip(): st.error("نام را وارد کنید.")
@@ -1843,7 +1853,7 @@ elif selected == "gold":
                 _q_display = float(_latest_q.get("quantity", 0) or 0) if _latest_q else 0
                 st.markdown("**🏦 هولدینگ فعلی**")
                 h1, h2, h3 = st.columns(3)
-                h1.metric("📦 تعداد واحد", f"{_q_display:,.4f}")
+                h1.metric("📦 تعداد واحد", fmt_qty(_qty_display))
                 h2.metric("💰 ارزش ریالی", f"{_v_irr:,.0f} ریال")
                 h3.metric("💵 ارزش دلاری", f"${_v_usd:,.2f}" if _v_usd else "—")
             else:
@@ -1923,13 +1933,13 @@ elif selected == "gold":
                             st.divider()
                             r1, r2, r3 = st.columns(3)
                             r1.metric("💵 دلار به‌دست‌آمده", f"${dollars:,.4f}")
-                            r2.metric("📦 واحد پس از خرید مجدد", f"{new_units:,.4f}")
+                                                        r2.metric("📦 واحد پس از خرید مجدد", fmt_qty(new_units))
                             if net_units > 0:
-                                r3.metric("✅ سود خالص", f"+{net_units:,.4f} واحد", delta=f"{net_irr:+,.0f} ریال")
-                                st.success(f"✅ سودآور: **{net_units:,.4f} واحد** بیشتر")
+                                r3.metric("✅ سود خالص", f"+{fmt_qty(net_units)} واحد", delta=f"{net_irr:+,.0f} ریال")
+                                st.success(f"✅ سودآور: **{fmt_qty(net_units)} واحد** بیشتر")
                             else:
-                                r3.metric("❌ ضرر خالص", f"{net_units:,.4f} واحد", delta=f"{net_irr:+,.0f} ریال")
-                                st.error(f"❌ ضرر: {abs(net_units):,.4f} واحد")
+                                r3.metric("❌ ضرر خالص", f"{fmt_qty(net_units)} واحد", delta=f"{net_irr:+,.0f} ریال")
+                                st.error(f"❌ ضرر: {fmt_qty(abs(net_units))} واحد")
                             if 0 < net_units < calc_units * 0.05:
                                 st.info("💡 سود کمتر از ۵٪ — ارزش ریسک ندارد.")
 
@@ -1945,7 +1955,7 @@ elif selected == "gold":
                             break
                     cg1, cg2, cg3, cg4 = st.columns([2, 1.6, 2, 2])
                     g_date = cg1.text_input("تاریخ (شمسی)", value=today_jalali_str(), key=f"gdate_{fund['id']}")
-                    g_qty = cg2.number_input("مقدار (تعداد واحد)", min_value=0.0, format="%.4f",
+                                       g_qty = cg2.number_input("مقدار (تعداد واحد)", min_value=0.0, format="%.10g",
                                              value=_last_qty, step=1.0, key=f"gqty_{fund['id']}",
                                              help="تعداد واحدهای موجود — برای اینکه به‌عنوان دارایی حساب شود")
                     g_price = cg3.number_input("قیمت واحد (ریال)", min_value=0.0, format="%.0f", step=1000.0, key=f"gprice_{fund['id']}")
@@ -2045,7 +2055,7 @@ elif selected == "gold":
 
                     rc = st.columns([1.7, 1.3, 1.5, 1.6, 1.3, 1.3, 1.3, 1.3, 0.6, 0.6])
                     rc[0].markdown(f"📅 {r['date_jalali']}")
-                    rc[1].markdown(f"**{_qty:,.4f}**" if _has_qty_field else "—")
+                    rc[1].markdown(f"**{fmt_qty(_qty)}**" if _has_qty_field else "—")
                     rc[2].markdown(f"{r['unit_price']:,.0f}")
                     rc[3].markdown(f"**{_val:,.0f}**" if _val else "—")
 
@@ -2088,8 +2098,8 @@ elif selected == "gold":
                         with st.form(gfk):
                             ec1, ec2, ec3, ec4 = st.columns([2, 1.6, 2, 2])
                             er_date = ec1.text_input("تاریخ", value=r["date_jalali"], key=f"g_ed_date_{r['id']}")
-                            er_qty = ec2.number_input("مقدار", value=float(r.get("quantity", 0) or 0),
-                                                     min_value=0.0, format="%.4f", step=1.0,
+                                                        er_qty = ec2.number_input("مقدار", value=float(r.get("quantity", 0) or 0),
+                                                     min_value=0.0, format="%.10g", step=1.0,
                                                      key=f"g_ed_qty_{r['id']}")
                             er_price = ec3.number_input("قیمت واحد", value=float(r["unit_price"]),
                                                        min_value=0.0, format="%.0f", step=1000.0,
@@ -2171,11 +2181,22 @@ elif selected.startswith("asset_"):
             if rate is None:
                 st.warning("⚠️ ابتدا نرخ دلار را در صفحه «💵 دلار» ثبت کنید.")
             else:
-                with st.form(f"add_record_{asset['id']}", clear_on_submit=True):
+                                with st.form(f"add_record_{asset['id']}", clear_on_submit=True):
                     rc1, rc2, rc3, rc4 = st.columns([2, 2, 2, 3])
                     r_date = rc1.text_input("تاریخ (شمسی)", value=today_jalali_str())
-                    r_qty = rc2.number_input("تعداد", min_value=0.0, format="%.4f", step=1.0)
-                    r_price = rc3.number_input("قیمت واحد", min_value=0.0, format="%.2f", step=1000.0)
+                    # 🆕 پیش‌فرض از آخرین رکورد
+                    _last_q, _last_p = 0.0, 0.0
+                    _sorted_recs = sorted(asset.get("records", []),
+                                          key=lambda x: x.get("date_gregorian", ""), reverse=True)
+                    if _sorted_recs:
+                        _last_q = float(_sorted_recs[0].get("quantity", 0) or 0)
+                        _last_p = float(_sorted_recs[0].get("unit_price", 0) or 0)
+                    r_qty = rc2.number_input("تعداد", min_value=0.0, format="%.10g",
+                                             step=1.0, value=_last_q)
+                    _p_fmt = "%.0f" if asset["currency"] == "IRR" else "%.4f"
+                    _p_step = 1000.0 if asset["currency"] == "IRR" else 1.0
+                    r_price = rc3.number_input("قیمت واحد", min_value=0.0,
+                                               format=_p_fmt, step=_p_step, value=_last_p)
                     r_note = rc4.text_input("توضیح")
                     if st.form_submit_button("💾 ثبت", use_container_width=True):
                         jd = parse_jalali(r_date)
@@ -2192,17 +2213,56 @@ elif selected.startswith("asset_"):
                         else:
                             st.error("تاریخ معتبر و مقادیر > 0 لازم است.")
 
-        records = asset.get("records", [])
+                records = asset.get("records", [])
+        if len(records) >= 2:
+            st.subheader("📈 نمودار مقایسه‌ای (نرمال‌شده به ۱۰۰)")
+            _sorted_chart = sorted(records, key=lambda x: x.get("date_gregorian", ""))
+            _base = _sorted_chart[0]
+            _base_qty = float(_base.get("quantity", 0) or 0)
+            _base_price = float(_base.get("unit_price", 0) or 0)
+            _base_val = _base_qty * _base_price
+            if _base_qty > 0 and _base_price > 0 and _base_val > 0:
+                _dates = [r["date_jalali"] for r in _sorted_chart]
+                _qty_idx = [(float(r.get("quantity", 0) or 0) / _base_qty) * 100 for r in _sorted_chart]
+                _price_idx = [(float(r.get("unit_price", 0) or 0) / _base_price) * 100 for r in _sorted_chart]
+                _val_idx = [((float(r.get("quantity", 0) or 0) * float(r.get("unit_price", 0) or 0)) / _base_val) * 100 for r in _sorted_chart]
+
+                _fig = go.Figure()
+                _fig.add_trace(go.Scatter(x=_dates, y=_price_idx, mode="lines+markers", name="قیمت واحد",
+                                          line=dict(color="#3b82f6", width=3), marker=dict(size=7)))
+                _fig.add_trace(go.Scatter(x=_dates, y=_qty_idx, mode="lines+markers", name="تعداد",
+                                          line=dict(color="#8b5cf6", width=3), marker=dict(size=7)))
+                _fig.add_trace(go.Scatter(x=_dates, y=_val_idx, mode="lines+markers", name="ارزش کل",
+                                          line=dict(color="#10b981", width=3), marker=dict(size=7)))
+                _fig.update_layout(
+                    font=dict(family="Vazirmatn, Tahoma", size=13, color="#e6edf3" if _dark else "#1f2937"),
+                    yaxis=dict(title="شاخص (پایه=۱۰۰)", tickformat=".0f"),
+                    xaxis=dict(title="تاریخ"), margin=dict(t=30, b=20),
+                    hovermode="x unified",
+                    paper_bgcolor="rgba(0,0,0,0)" if _dark else "white",
+                    plot_bgcolor="rgba(0,0,0,0)" if _dark else "white",
+                    legend=dict(orientation="h", yanchor="bottom", y=-0.25, xanchor="center", x=0.5))
+                st.plotly_chart(_fig, use_container_width=True)
+
+                _lq, _lp, _lv = _qty_idx[-1], _price_idx[-1], _val_idx[-1]
+                _m1, _m2, _m3 = st.columns(3)
+                _m1.metric("📊 تغییر قیمت واحد", f"{_lp - 100:+.2f}%")
+                _m2.metric("📦 تغییر تعداد", f"{_lq - 100:+.2f}%")
+                _m3.metric("💰 تغییر ارزش کل", f"{_lv - 100:+.2f}%")
+
+                if _lv > 105 and _lp < 95:
+                    st.warning(f"⚠️ ارزش کل {_lv-100:+.1f}% رشد کرده ولی قیمت واحد {_lp-100:+.1f}% افت داشته — رشد ارزش ناشی از افزایش تعداد است، نه عملکرد قیمتی.")
+                elif _lp > 105 and _lq < 95:
+                    st.info(f"💡 قیمت واحد {_lp-100:+.1f}% رشد داشته — عملکرد مثبت قیمتی.")
         if records:
             st.subheader("📋 تاریخچه رکوردها")
             sorted_recs = sorted(records, key=lambda x: x.get("date_gregorian", ""), reverse=True)
             for rec in sorted_recs:
                 with st.container(border=True):
-                    c1, c2, c3, c4, c5, c6 = st.columns([2, 2, 2, 3, 1, 1])
-                    c1.markdown(f"📅 {rec['date_jalali']}")
-                    c2.markdown(f"**{rec['quantity']:,.4f}**")
-                    c3.markdown(f"{rec['unit_price']:,.0f}")
-                    c4.caption(f"ارزش: {rec['quantity']*rec['unit_price']:,.0f} {currency_label(asset['currency'])}")
+                                        c1.markdown(f"📅 {rec['date_jalali']}")
+                    c2.markdown(f"**{fmt_qty(rec['quantity'])}**")
+                    c3.markdown(fmt_num(rec['unit_price']))
+                    c4.caption(f"ارزش: {fmt_num(rec['quantity']*rec['unit_price'])} {currency_label(asset['currency'])}")
                     if c5.button("✏️", key=f"edit_btn_asset_{asset['id']}_{rec['id']}"):
                         st.session_state[f"edit_open_asset_{rec['id']}"] = not st.session_state.get(f"edit_open_asset_{rec['id']}", False)
                     if c6.button("🗑️", key=f"del_asset_rec_{asset['id']}_{rec['id']}"):
@@ -2216,8 +2276,8 @@ elif selected.startswith("asset_"):
                         with st.form(afk):
                             ec1, ec2, ec3, ec4 = st.columns([2, 2, 2, 3])
                             er_date = ec1.text_input("تاریخ", value=rec["date_jalali"], key=f"a_ed_date_{rec['id']}")
-                            er_qty = ec2.number_input("تعداد", value=float(rec["quantity"]), min_value=0.0,
-                                                     format="%.4f", step=1.0, key=f"a_ed_qty_{rec['id']}")
+                                                       er_qty = ec2.number_input("تعداد", value=float(rec["quantity"]), min_value=0.0,
+                                                     format="%.10g", step=1.0, key=f"a_ed_qty_{rec['id']}")
                             er_price = ec3.number_input("قیمت واحد", value=float(rec["unit_price"]),
                                                        min_value=0.0, format="%.2f", step=1000.0,
                                                        key=f"a_ed_price_{rec['id']}")
