@@ -1665,7 +1665,7 @@ if selected == "overview":
         disp["تعداد"] = disp["تعداد"].apply(fmt_num)
         disp["قیمت واحد"] = disp.apply(lambda r: f"{fmt_num(r['قیمت واحد'])} {r['ارز']}" if r['قیمت واحد'] else "—", axis=1)
         disp["ارزش"] = disp.apply(lambda r: f"{fmt_num(r['ارزش'])} {r['ارز']}" if r['ارزش'] else "—", axis=1)
-                disp["معادل_دلاری"] = disp["معادل_دلاری"].apply(lambda x: f"${fmt_num(x, max_dec=2)}" if pd.notna(x) else "—")
+        disp["معادل_دلاری"] = disp["معادل_دلاری"].apply(lambda x: f"${fmt_num(x, max_dec=2)}" if pd.notna(x) else "—")
         disp = disp[["دارایی", "تعداد", "قیمت واحد", "ارزش", "معادل_دلاری", "آخرین_تاریخ"]]
         disp.columns = ["دارایی", "تعداد", "قیمت واحد", "ارزش", "معادل دلاری", "آخرین بروزرسانی"]
         render_html_table(disp, dark=_dark)
