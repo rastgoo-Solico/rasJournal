@@ -2302,13 +2302,14 @@ elif selected.startswith("asset_"):
                 if _first_rate is not None:
                     _fig.add_trace(go.Scatter(
                         x=_dates, y=_rate_idx, mode="lines+markers", name="💵 نرخ دلار (مرجع)",
-                        line=dict(color="#f59e0b", width=2, dash="dot"),
-                        marker=dict(size=5), connectgaps=False))
+                       line=dict(color="#ef4444", width=2, dash="dot"),
+                        marker=dict(size=5, color="#ef4444"), connectgaps=False))
+                        
                 if _first_ounce is not None:
                     _fig.add_trace(go.Scatter(
                         x=_dates, y=_ounce_idx, mode="lines+markers", name="🥇 انس طلا (مرجع)",
-                        line=dict(color="#ef4444", width=2, dash="dot"),
-                        marker=dict(size=5, color="#ef4444"), connectgaps=False))
+                         line=dict(color="#f59e0b", width=2, dash="dot"),
+                        marker=dict(size=5), connectgaps=False))
 
                 _fig.update_layout(
                     font=dict(family="Vazirmatn, Tahoma", size=13, color="#e6edf3" if _dark else "#1f2937"),
