@@ -2282,8 +2282,7 @@ elif selected.startswith("asset_"):
                 elif abs(_last_irr - 100) < 1 and abs(_last_usd - 100) < 1:
                     st.caption("⚪ قیمت در بازه مورد بررسی تقریباً ثابت مانده است.")
 
-        if records:
-            st.subheader("📋 تاریخچه رکوردها")
+      
         if records:
             st.subheader("📋 تاریخچه رکوردها")
             sorted_recs = sorted(records, key=lambda x: x.get("date_gregorian", ""), reverse=True)
