@@ -2200,13 +2200,37 @@ elif selected.startswith("asset_"):
                         else:
                             st.error("تاریخ معتبر و مقادیر > 0 لازم است.")
 
-                records = asset.get("records", [])
+        records = asset.get("records", [])
         if len(records) >= 2:
             st.subheader("📈 نمودار مقایسه‌ای (نرمال‌شده به ۱۰۰)")
-            st.caption("مقایسه قیمت به ریال و معادل دلاری آن — همان چیزی که در صندوق طلا می‌بینید. "
-                       "اگر خط دلاری زیر خط ریالی حرکت کند، رشد قیمت فقط ناشی از رشد دلار بوده است.")
+            st.caption(
+                "خطوط اصلی: قیمت ریالی و معادل دلاری دارایی. "
+                "خطوط مرجع (چینقطه‌چین): 💵 نرخ دلار و 🥇 انس طلا — "
+                "اگر خط دلاری دارایی زیر خط دلار حرکت کند، افت قیمت فقط ناشی از رشد دلار بوده است. "
+                "🥇 انس طلا از رکوردهای صندوق‌های طلا استخراج می‌شود."
+            )
 
             _sorted_chart = sorted(records, key=lambda x: x.get("date_gregorian", ""))
+
+            # تاریخچه انس طلا از همه صندوق‌ها
+            _ounce_hist = []
+            for _f in data.get("gold_funds", []):
+                for _r in _f.get("records", []):
+                    _oz = float(_r.get("ounce_price_usd", 0) or 0)
+                    _dt = _r.get("date_gregorian", "")[:10]
+                    if _oz > 0 and _dt:
+                        _ounce_hist.append((_dt, _oz))
+            _ounce_hist.sort(key=lambda x: x[0])
+
+            def _val_on(hist, date_str):
+                v = None
+                for _d, _val in hist:
+                    if _d <= date_str:
+                        v = _val
+                    else:
+                        break
+                return v
+
             _valid_rows = []
             for _r in _sorted_chart:
                 _unit = float(_r.get("unit_price", 0) or 0)
@@ -2214,6 +2238,7 @@ elif selected.startswith("asset_"):
                     continue
                 _date = _r.get("date_gregorian", "")[:10]
                 _rate_at_date = _rate_at(data, _date) if _date else rate
+                _ounce_at_date = _val_on(_ounce_hist, _date) if _date else None
 
                 if asset["currency"] == "IRR":
                     _irr_price = _unit
@@ -2226,13 +2251,21 @@ elif selected.startswith("asset_"):
                     "record": _r,
                     "irr_price": _irr_price,
                     "usd_price": _usd_price,
+                    "rate": _rate_at_date,
+                    "ounce": _ounce_at_date,
                 })
 
+            # پایه مستقل برای خطوط مرجع
             _first_valid = None
+            _first_rate = None
+            _first_ounce = None
             for _v in _valid_rows:
-                if _v["irr_price"] and _v["usd_price"]:
+                if _first_valid is None and _v["irr_price"] and _v["usd_price"]:
                     _first_valid = _v
-                    break
+                if _first_rate is None and _v["rate"] and _v["rate"] > 0:
+                    _first_rate = _v["rate"]
+                if _first_ounce is None and _v["ounce"] and _v["ounce"] > 0:
+                    _first_ounce = _v["ounce"]
 
             if _first_valid is not None:
                 _dates = [_v["record"]["date_jalali"] for _v in _valid_rows]
@@ -2246,6 +2279,16 @@ elif selected.startswith("asset_"):
                     if _v["usd_price"] else None
                     for _v in _valid_rows
                 ]
+                _rate_idx = [
+                    (_v["rate"] / _first_rate) * 100
+                    if _v["rate"] and _first_rate and _first_rate > 0 else None
+                    for _v in _valid_rows
+                ]
+                _ounce_idx = [
+                    (_v["ounce"] / _first_ounce) * 100
+                    if _v["ounce"] and _first_ounce and _first_ounce > 0 else None
+                    for _v in _valid_rows
+                ]
 
                 _fig = go.Figure()
                 _fig.add_trace(go.Scatter(
@@ -2256,6 +2299,16 @@ elif selected.startswith("asset_"):
                     x=_dates, y=_usd_idx, mode="lines+markers", name="💵 قیمت دلاری",
                     line=dict(color="#10b981", width=3), marker=dict(size=7),
                     connectgaps=False))
+                if _first_rate is not None:
+                    _fig.add_trace(go.Scatter(
+                        x=_dates, y=_rate_idx, mode="lines+markers", name="💵 نرخ دلار (مرجع)",
+                        line=dict(color="#f59e0b", width=2, dash="dot"),
+                        marker=dict(size=5), connectgaps=False))
+                if _first_ounce is not None:
+                    _fig.add_trace(go.Scatter(
+                        x=_dates, y=_ounce_idx, mode="lines+markers", name="🥇 انس طلا (مرجع)",
+                        line=dict(color="#eab308", width=2, dash="dot"),
+                        marker=dict(size=5), connectgaps=False))
 
                 _fig.update_layout(
                     font=dict(family="Vazirmatn, Tahoma", size=13, color="#e6edf3" if _dark else "#1f2937"),
@@ -2282,7 +2335,11 @@ elif selected.startswith("asset_"):
                 elif abs(_last_irr - 100) < 1 and abs(_last_usd - 100) < 1:
                     st.caption("⚪ قیمت در بازه مورد بررسی تقریباً ثابت مانده است.")
 
-      
+                if _first_ounce is None:
+                    st.caption("ℹ️ خط انس طلا نمایش داده نمی‌شود چون هیچ صندوق طلایی با فیلد «انس» ثبت نشده است.")
+                if _first_rate is None:
+                    st.caption("ℹ️ خط دلار نمایش داده نمی‌شود چون نرخ دلاری در بازه این دارایی ثبت نشده است.")
+
         if records:
             st.subheader("📋 تاریخچه رکوردها")
             sorted_recs = sorted(records, key=lambda x: x.get("date_gregorian", ""), reverse=True)
