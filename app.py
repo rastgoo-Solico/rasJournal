@@ -162,7 +162,6 @@ def jalali_to_gregorian_iso(jdate, time_str="00:00"):
     return f"{g.strftime('%Y-%m-%d')}T{time_str}:00"
 
 def fmt_num(x, max_dec=4):
-    """قالب‌بندی عدد با جداکننده هزارگان و بدون صفرهای اضافی انتهایی."""
     try:
         f = float(x)
         if f == int(f):
@@ -173,7 +172,6 @@ def fmt_num(x, max_dec=4):
         return str(x)
 
 def fmt_qty(x):
-    """نمایش مقادیر/تعداد بدون .0000 — حداکثر ۴ رقم اعشار."""
     return fmt_num(x, max_dec=4)
 
 def _compact_json(obj):
@@ -707,6 +705,200 @@ def ounce_signal(fund, days=90):
     elif diff > 0: return f"🟡 انس {diff:+.1f}% بالای میانگین — کمی فروش"
     elif diff > -5: return f"🟢 انس {diff:+.1f}% زیر میانگین — کمی خرید"
     else: return f"🟢🟢 انس {diff:+.1f}% زیر میانگین — خرید قوی"
+
+# ================== 🧠 Smart Money Oscillator (SMO) ==================
+def compute_smo(records, ema_span=3, threshold=30, currency="IRR", data=None):
+    """محاسبه اوسیلاتور پول هوشمند از رکوردهای دارای داده جریان پول."""
+    valid = []
+    for r in records:
+        if (r.get("money_inflow_milliard_rial") is not None
+                and float(r.get("shares_traded", 0) or 0) > 0
+                and float(r.get("unit_price", 0) or 0) > 0
+                and r.get("date_gregorian")):
+            net_rial = float(r["money_inflow_milliard_rial"]) * 1e9
+            price_rial = float(r["unit_price"])
+            if currency == "USD":
+                if data is None:
+                    continue
+                rate = _rate_at(data, r["date_gregorian"][:10])
+                if not rate or rate <= 0:
+                    continue
+                price_rial = price_rial * rate
+            trading_rial = price_rial * float(r["shares_traded"])
+            if trading_rial <= 0:
+                continue
+            raw_ratio = net_rial / trading_rial
+            valid.append({
+                "date": r.get("date_jalali") or r["date_gregorian"][:10],
+                "date_greg": r["date_gregorian"],
+                "price": float(r["unit_price"]),
+                "raw_ratio": raw_ratio,
+                "flow_pct": raw_ratio * 100,
+                "net_flow_billion": float(r["money_inflow_milliard_rial"]),
+                "shares": int(r["shares_traded"]),
+                "trading_value_irr": trading_rial,
+            })
+    if len(valid) < 2:
+        return pd.DataFrame()
+    df = pd.DataFrame(valid).sort_values("date_greg").reset_index(drop=True)
+    df["smo"] = df["flow_pct"].ewm(span=ema_span, adjust=False).mean()
+    df["csmo"] = df["flow_pct"].cumsum()
+    df = _detect_smo_divergences(df)
+    return df
+
+def _detect_smo_divergences(df, lookback=3, min_smo_change=10):
+    """تشخیص واگرایی بین روند قیمت و روند SMO."""
+    df["divergence"] = None
+    if len(df) < lookback + 1:
+        return df
+    for i in range(lookback, len(df)):
+        price_change = df.loc[i, "price"] - df.loc[i - lookback, "price"]
+        smo_change = df.loc[i, "smo"] - df.loc[i - lookback, "smo"]
+        if price_change < 0 and smo_change > min_smo_change:
+            df.loc[i, "divergence"] = "bullish"
+        elif price_change > 0 and smo_change < -min_smo_change:
+            df.loc[i, "divergence"] = "bearish"
+    return df
+
+def interpret_smo_signal(df, threshold=30):
+    """تفسیر متنی سیگنال فعلی SMO."""
+    if df.empty:
+        return None, None
+    last = df.iloc[-1]
+    smo = float(last["smo"])
+    if smo >= threshold:
+        return "🟢🟢", f"ورود پول قوی (SMO: {smo:+.1f})"
+    elif smo >= threshold / 3:
+        return "🟢", f"ورود پول (SMO: {smo:+.1f})"
+    elif smo <= -threshold:
+        return "🔴🔴", f"خروج پول قوی (SMO: {smo:+.1f})"
+    elif smo <= -threshold / 3:
+        return "🔴", f"خروج پول (SMO: {smo:+.1f})"
+    else:
+        return "⚪", f"خنثی (SMO: {smo:+.1f})"
+
+def render_smo_chart(df, dark, threshold=30):
+    """نمودار اوسیلاتور: میله جریان خام + خط SMO + خط CSMO تجمعی."""
+    fig = go.Figure()
+
+    colors = ["#10b981" if v >= 0 else "#ef4444" for v in df["flow_pct"]]
+    fig.add_trace(go.Bar(
+        x=df["date"], y=df["flow_pct"],
+        name="جریان خام (%)",
+        marker_color=colors, opacity=0.45,
+        hovertemplate="%{x}<br>جریان خام: %{y:+.2f}%<extra></extra>",
+    ))
+    fig.add_trace(go.Scatter(
+        x=df["date"], y=df["smo"],
+        mode="lines+markers", name="SMO (EMA)",
+        line=dict(color="#8b5cf6", width=3),
+        marker=dict(size=8, color="#8b5cf6", symbol="diamond"),
+        hovertemplate="%{x}<br>SMO: %{y:+.2f}<extra></extra>",
+    ))
+    fig.add_trace(go.Scatter(
+        x=df["date"], y=df["csmo"],
+        mode="lines", name="CSMO (تجمعی)",
+        line=dict(color="#f59e0b", width=2, dash="dot"),
+        yaxis="y2",
+        hovertemplate="%{x}<br>CSMO: %{y:+.1f}<extra></extra>",
+    ))
+
+    fig.add_hline(y=0, line_color="#6b7280", line_width=1)
+    fig.add_hline(y=threshold, line_color="#10b981",
+                  line_width=1, line_dash="dash", opacity=0.6)
+    fig.add_hline(y=-threshold, line_color="#ef4444",
+                  line_width=1, line_dash="dash", opacity=0.6)
+    fig.add_hrect(y0=threshold, y1=115, fillcolor="#10b981",
+                  opacity=0.07, line_width=0)
+    fig.add_hrect(y0=-115, y1=-threshold, fillcolor="#ef4444",
+                  opacity=0.07, line_width=0)
+
+    for _, row in df[df["divergence"].notna()].iterrows():
+        is_bull = row["divergence"] == "bullish"
+        fig.add_trace(go.Scatter(
+            x=[row["date"]], y=[row["smo"]],
+            mode="markers",
+            marker=dict(
+                size=15,
+                color="#10b981" if is_bull else "#ef4444",
+                symbol="triangle-up" if is_bull else "triangle-down",
+                line=dict(color="white", width=2),
+            ),
+            name="واگرایی صعودی 📈" if is_bull else "واگرایی نزولی 📉",
+            hovertemplate=(
+                f"%{{x}}<br>{'📈 واگرایی صعودی' if is_bull else '📉 واگرایی نزولی'}"
+                f"<br>SMO: %{{y:+.2f}}<extra></extra>"
+            ),
+        ))
+
+    text_col = "#e6edf3" if dark else "#1f2937"
+    fig.update_layout(
+        height=420,
+        font=dict(family="Vazirmatn, Tahoma", size=12, color=text_col),
+        paper_bgcolor="rgba(0,0,0,0)" if dark else "white",
+        plot_bgcolor="rgba(0,0,0,0)" if dark else "white",
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=-0.22,
+                    xanchor="center", x=0.5),
+        margin=dict(t=30, b=20, l=10, r=60),
+        yaxis=dict(title="SMO / جریان خام (%)",
+                   range=[-115, 115], tickformat="+.0f"),
+        yaxis2=dict(title="CSMO", overlaying="y", side="right", showgrid=False),
+        xaxis=dict(title="تاریخ"),
+    )
+    return fig
+
+def render_smo_section(records, dark, currency="IRR", data=None, show_help=True):
+    """رندر بخش SMO (سیگنال + نمودار + واگرایی + جدول)"""
+    _smo_df = compute_smo(records, currency=currency, data=data)
+    if _smo_df.empty:
+        if any(r.get("money_inflow_milliard_rial") is not None for r in records):
+            st.info(
+                "ℹ️ برای نمایش اوسیلاتور، حداقل **۲ رکورد** با "
+                "«جریان پول» و «تعداد سهام معامله شده» وارد کنید."
+            )
+        return None
+    st.markdown("---")
+    st.markdown("**🧠 اوسیلاتور پول هوشمند (SMO)**")
+    _level, _text = interpret_smo_signal(_smo_df)
+    if _level:
+        st.markdown(f"### {_level} {_text}")
+    if show_help:
+        st.caption(
+            "**SMO** = میانگین متحرک نمایی از «ورود پول خالص ÷ ارزش معاملات × ۱۰۰» "
+            "(بازه [-۱۰۰, +۱۰۰]). بالاتر از **+۳۰** = تجمیع (ورود پول)، "
+            "پایین‌تر از **-۳۰** = توزیع (خروج پول). "
+            "**CSMO** = مجموع تجمعی جریان (مثل OBV) — روند بلندمدت را نشان می‌دهد."
+        )
+    st.plotly_chart(render_smo_chart(_smo_df, dark), use_container_width=True)
+
+    _divs = _smo_df[_smo_df["divergence"].notna()]
+    if not _divs.empty:
+        _last = _divs.iloc[-1]
+        if _last["divergence"] == "bullish":
+            st.success(
+                f"📈 **واگرایی صعودی** در {_last['date']} — "
+                f"قیمت نزولی ولی جریان پول صعودی (احتمال برگشت)"
+            )
+        else:
+            st.warning(
+                f"📉 **واگرایی نزولی** در {_last['date']} — "
+                f"قیمت صعودی ولی جریان پول نزولی (احتمال توزیع)"
+            )
+
+    with st.expander("📊 جدول جزئیات SMO"):
+        _tbl = _smo_df[["date", "price", "net_flow_billion", "shares",
+                       "flow_pct", "smo", "csmo"]].copy()
+        _tbl["net_flow_billion"] = _tbl["net_flow_billion"].apply(lambda x: f"{x:+,.2f}")
+        _tbl["flow_pct"] = _tbl["flow_pct"].apply(lambda x: f"{x:+.2f}%")
+        _tbl["smo"] = _tbl["smo"].apply(lambda x: f"{x:+.2f}")
+        _tbl["csmo"] = _tbl["csmo"].apply(lambda x: f"{x:+.1f}")
+        _tbl["shares"] = _tbl["shares"].apply(lambda x: f"{x:,}")
+        _tbl["price"] = _tbl["price"].apply(fmt_num)
+        _tbl.columns = ["تاریخ", "قیمت", "ورود خالص (میلیارد)",
+                       "سهام", "جریان خام", "SMO", "CSMO"]
+        render_html_table(_tbl.sort_values("تاریخ", ascending=False), dark=dark)
+    return _smo_df
 
 # ================== محاسبه بازده ماهانه ==================
 def compute_monthly_returns(data, year_jalali):
@@ -1957,6 +2149,46 @@ elif selected == "gold":
                             total_val = g_qty * g_price
                             total_usd = total_val / usd_rate_current if usd_rate_current > 0 else 0
                             st.info(f"🏦 **هولدینگ:** {fmt_qty(g_qty)} واحد = **{fmt_num(total_val)} ریال** (~${total_usd:,.2f})")
+
+                    # 🧠 فیلدهای اختیاری جریان پول هوشمند
+                    st.divider()
+                    st.markdown("**🧠 تحلیل جریان پول هوشمند (اختیاری)**")
+                    fc1, fc2, fc3 = st.columns([1.6, 1.4, 1.6])
+                    flow_dir = fc1.radio(
+                        "جریان پول",
+                        ["بدون داده", "🟢 ورود", "🔴 خروج"],
+                        horizontal=True,
+                        key=f"flow_dir_{fund['id']}",
+                        help="اگر داده جریان پول ندارید، «بدون داده» را انتخاب کنید",
+                    )
+                    flow_amount = 0.0
+                    shares_traded = 0
+                    if flow_dir != "بدون داده":
+                        flow_amount = fc2.number_input(
+                            "مقدار (میلیارد ریال)",
+                            min_value=0.0, step=1.0, format="%.2f",
+                            key=f"flow_amt_{fund['id']}",
+                        )
+                        shares_traded = fc3.number_input(
+                            "تعداد سهام معامله شده",
+                            min_value=0, step=1000, format="%d",
+                            key=f"flow_shares_{fund['id']}",
+                        )
+                        if flow_amount > 0 and shares_traded > 0 and g_price > 0:
+                            net_rial = flow_amount * 1e9 * (1 if flow_dir == "🟢 ورود" else -1)
+                            trading_rial = g_price * shares_traded
+                            ratio_pct = (net_rial / trading_rial) * 100
+                            if abs(ratio_pct) > 105:
+                                st.warning(
+                                    f"⚠️ نسبت **{ratio_pct:+.1f}%** خارج از بازه منطقی [-۱۰۰, +۱۰۰] است. "
+                                    "بررسی کنید: آیا مقدار ورود پول و تعداد سهام درست وارد شده؟"
+                                )
+                            else:
+                                st.caption(
+                                    f"📊 نسبت جریان خام: **{ratio_pct:+.2f}%** "
+                                    f"({flow_dir.split()[1]} پول ÷ ارزش معاملات)"
+                                )
+
                     if st.button("💾 ثبت رکورد", key=f"gsave_{fund['id']}", use_container_width=True):
                         jd = parse_jalali(g_date)
                         if jd is None:
@@ -1965,17 +2197,32 @@ elif selected == "gold":
                             st.error("مقادیر باید > 0 باشند.")
                         else:
                             giso = jalali_to_gregorian_iso(jd, datetime.now().strftime("%H:%M"))
+                            # تعیین مقدار علامت‌دار
+                            if flow_dir == "بدون داده" or flow_amount <= 0 or shares_traded <= 0:
+                                flow_signed = None
+                                shares_val = None
+                            elif flow_dir == "🟢 ورود":
+                                flow_signed = float(flow_amount)
+                                shares_val = int(shares_traded)
+                            else:
+                                flow_signed = -float(flow_amount)
+                                shares_val = int(shares_traded)
                             fund.setdefault("records", []).append({
                                 "id": _short_id(), "date_gregorian": giso,
                                 "date_jalali": jd.strftime("%Y/%m/%d"),
                                 "quantity": g_qty,
                                 "unit_price": g_price, "ounce_price_usd": g_ounce,
-                                "usd_rate_used": usd_rate_current, "note": g_note.strip()})
+                                "usd_rate_used": usd_rate_current, "note": g_note.strip(),
+                                "money_inflow_milliard_rial": flow_signed,
+                                "shares_traded": shares_val,
+                            })
                             sync_usd_rates_to_gold_funds(data)
                             st.session_state.data = data
                             save_all(data)
                             for k in [f"gdate_{fund['id']}", f"gprice_{fund['id']}",
-                                      f"gounce_{fund['id']}", f"gnote_{fund['id']}"]:
+                                      f"gounce_{fund['id']}", f"gnote_{fund['id']}",
+                                      f"flow_dir_{fund['id']}", f"flow_amt_{fund['id']}",
+                                      f"flow_shares_{fund['id']}"]:
                                 st.session_state.pop(k, None)
                             st.rerun()
 
@@ -2013,9 +2260,12 @@ elif selected == "gold":
                     elif last_usd > 105:
                         st.success(f"🟢 **سود دلاری واقعی:** {last_usd-100:+.1f}%")
 
+            # 🧠 اوسیلاتور پول هوشمند
+            render_smo_section(records, _dark, currency="IRR")
+
             if records and analytics:
                 st.markdown("**📋 تاریخچه رکوردها**")
-                hc = st.columns([1.7, 1.3, 1.5, 1.6, 1.3, 1.3, 1.3, 1.3, 0.6, 0.6])
+                hc = st.columns([1.7, 1.3, 1.5, 1.6, 1.3, 1.3, 1.3, 1.3, 1.3, 0.6, 0.6])
                 hc[0].caption("**تاریخ**")
                 hc[1].caption("**تعداد**")
                 hc[2].caption("**قیمت واحد**")
@@ -2024,9 +2274,17 @@ elif selected == "gold":
                 hc[5].caption("**دلار**")
                 hc[6].caption("**واحد/انس**")
                 hc[7].caption("**بازده دلاری**")
-                hc[8].caption("**✏️**")
-                hc[9].caption("**🗑️**")
+                hc[8].caption("**جریان خام**")
+                hc[9].caption("**✏️**")
+                hc[10].caption("**🗑️**")
                 st.divider()
+
+                # محاسبه SMO برای ستون جریان خام
+                _smo_df_all = compute_smo(records, currency="IRR")
+                _smo_lookup = {}
+                if not _smo_df_all.empty:
+                    for _, _row in _smo_df_all.iterrows():
+                        _smo_lookup[_row["date_greg"]] = _row["flow_pct"]
 
                 for a in list(reversed(analytics)):
                     r = a["record"]
@@ -2041,7 +2299,7 @@ elif selected == "gold":
                     if r.get("unit_price", 0) > 0 and r.get("usd_rate_used", 0) > 0:
                         units_for_ounce = (r["ounce_price_usd"] * r["usd_rate_used"]) / r["unit_price"]
 
-                    rc = st.columns([1.7, 1.3, 1.5, 1.6, 1.3, 1.3, 1.3, 1.3, 0.6, 0.6])
+                    rc = st.columns([1.7, 1.3, 1.5, 1.6, 1.3, 1.3, 1.3, 1.3, 1.3, 0.6, 0.6])
                     rc[0].markdown(f"📅 {r['date_jalali']}")
                     rc[1].markdown(f"**{fmt_qty(_qty)}**" if _has_qty_field else "—")
                     rc[2].markdown(fmt_num(r['unit_price']))
@@ -2064,328 +2322,381 @@ elif selected == "gold":
                         rc[5].markdown(usd_base)
 
                     rc[6].markdown(f"**{fmt_num(units_for_ounce)}**" if units_for_ounce else "—")
+                    rc[7].markdown(f"{usd_ret:+.1f}%" if usd_ret is not None else "—")
 
-                    if usd_ret is not None and abs(usd_ret) >= 0.05:
-                        color = "#10b981" if usd_ret > 0 else "#ef4444"
-                        arrow = "↑" if usd_ret > 0 else "↓"
-                        rc[7].markdown(f'<span style="color:{color};font-weight:700;">{arrow}{abs(usd_ret):.1f}%</span>', unsafe_allow_html=True)
+                    # ستون جریان خام
+                    _flow_pct_r = _smo_lookup.get(r.get("date_gregorian", ""))
+                    if _flow_pct_r is not None:
+                        _fc = "#10b981" if _flow_pct_r > 0 else "#ef4444"
+                        rc[8].markdown(f'<span style="color:{_fc};">{_flow_pct_r:+.1f}%</span>', unsafe_allow_html=True)
                     else:
-                        rc[7].markdown("—")
+                        rc[8].markdown("—")
 
-                    if rc[8].button("✏️", key=f"edit_btn_gold_{fund['id']}_{r['id']}"):
+                    if rc[9].button("✏️", key=f"edit_gold_{r['id']}"):
                         st.session_state[f"edit_open_gold_{r['id']}"] = not st.session_state.get(f"edit_open_gold_{r['id']}", False)
-                    if rc[9].button("🗑️", key=f"del_gold_rec_{fund['id']}_{r['id']}"):
+                    if rc[10].button("🗑️", key=f"delgold_{r['id']}"):
                         fund["records"] = [x for x in fund["records"] if x["id"] != r["id"]]
                         st.session_state.data = data
                         save_all(data)
                         st.rerun()
 
+                    # فرم ویرایش رکورد
                     if st.session_state.get(f"edit_open_gold_{r['id']}", False):
-                        gvk = f"v_gold_rec_{r['id']}"
-                        gfk = f"edit_gold_rec_{r['id']}_v{get_version(gvk)}"
-                        with st.form(gfk):
-                            ec1, ec2, ec3, ec4 = st.columns([2, 1.6, 2, 2])
-                            er_date = ec1.text_input("تاریخ", value=r["date_jalali"], key=f"g_ed_date_{r['id']}")
-                            er_qty = ec2.number_input("مقدار", value=float(r.get("quantity", 0) or 0),
-                                                     min_value=0.0, format="%.10g", step=1.0,
-                                                     key=f"g_ed_qty_{r['id']}")
-                            er_price = ec3.number_input("قیمت واحد", value=float(r["unit_price"]),
-                                                       min_value=0.0, format="%.0f", step=1000.0,
-                                                       key=f"g_ed_price_{r['id']}")
-                            er_ounce = ec4.number_input("انس (دلار)", value=float(r["ounce_price_usd"]),
-                                                       min_value=0.0, format="%.2f", step=1.0,
-                                                       key=f"g_ed_ounce_{r['id']}")
-                            ec5, ec6 = st.columns([2, 3])
-                            er_rate = ec5.number_input("نرخ دلار", value=float(r.get("usd_rate_used", 0)),
-                                                      min_value=0.0, format="%.0f", step=1000.0,
-                                                      key=f"g_ed_rate_{r['id']}")
-                            er_note = ec6.text_input("توضیح", value=r.get("note", ""),
-                                                    key=f"g_ed_note_{r['id']}")
-                            if er_price > 0 and er_ounce > 0 and er_rate > 0:
-                                new_u = (er_ounce * er_rate) / er_price
-                                st.info(f"📊 واحد برای ۱ انس: **{fmt_num(new_u)}** واحد")
-                            if er_qty > 0 and er_price > 0:
-                                st.info(f"🏦 ارزش: **{fmt_num(er_qty * er_price)} ریال**")
+                        vk = f"v_gold_{r['id']}"
+                        fk = f"edit_gold_{r['id']}_v{get_version(vk)}"
+                        with st.form(fk):
+                            ec1, ec2, ec3, ec4 = st.columns(4)
+                            eg_date = ec1.text_input("تاریخ", value=r.get("date_jalali", today_jalali_str()))
+                            eg_qty = ec2.number_input("مقدار", value=float(r.get("quantity", 0) or 0),
+                                                     min_value=0.0, format="%.10g", step=1.0)
+                            eg_price = ec3.number_input("قیمت واحد", value=float(r.get("unit_price", 0) or 0),
+                                                       min_value=0.0, format="%.0f", step=1000.0)
+                            eg_ounce = ec4.number_input("انس", value=float(r.get("ounce_price_usd", 0) or 0),
+                                                       min_value=0.0, format="%.2f", step=1.0)
+                            ec5, ec6 = st.columns(2)
+                            eg_usd = ec5.number_input("نرخ دلار", value=float(r.get("usd_rate_used", 0) or 0),
+                                                     min_value=0.0, format="%.0f", step=1000.0)
+                            eg_note = ec6.text_input("توضیح", value=r.get("note", ""))
+
+                            st.divider()
+                            st.markdown("**🧠 جریان پول (اختیاری)**")
+                            fc1, fc2, fc3 = st.columns([1.6, 1.4, 1.6])
+                            existing_flow = r.get("money_inflow_milliard_rial")
+                            if existing_flow is None:
+                                default_dir = "بدون داده"
+                            elif existing_flow > 0:
+                                default_dir = "🟢 ورود"
+                            else:
+                                default_dir = "🔴 خروج"
+                            eg_flow_dir = fc1.radio(
+                                "جریان پول", ["بدون داده", "🟢 ورود", "🔴 خروج"],
+                                index=["بدون داده", "🟢 ورود", "🔴 خروج"].index(default_dir),
+                                horizontal=True, key=f"eflow_dir_{r['id']}",
+                            )
+                            eg_flow_amt = fc2.number_input(
+                                "مقدار (میلیارد ریال)",
+                                value=abs(float(existing_flow)) if existing_flow else 0.0,
+                                min_value=0.0, step=1.0, format="%.2f",
+                                key=f"eflow_amt_{r['id']}",
+                            )
+                            eg_shares = fc3.number_input(
+                                "تعداد سهام",
+                                value=int(r.get("shares_traded", 0) or 0),
+                                min_value=0, step=1000, format="%d",
+                                key=f"eflow_shares_{r['id']}",
+                            )
                             if st.form_submit_button("💾 ذخیره", use_container_width=True):
-                                jd = parse_jalali(er_date)
-                                if jd and er_price > 0 and er_ounce > 0 and er_rate > 0:
-                                    tp = r["date_gregorian"][11:16] if len(r.get("date_gregorian", "")) >= 16 else "00:00"
-                                    giso = jalali_to_gregorian_iso(jd, tp)
+                                jd = parse_jalali(eg_date)
+                                if jd and eg_price > 0:
+                                    giso = jalali_to_gregorian_iso(jd, r["date_gregorian"][11:16] if len(r.get("date_gregorian", "")) >= 16 else "00:00")
+                                    if eg_flow_dir == "بدون داده" or eg_flow_amt <= 0 or eg_shares <= 0:
+                                        flow_signed = None
+                                        shares_val = None
+                                    elif eg_flow_dir == "🟢 ورود":
+                                        flow_signed = float(eg_flow_amt)
+                                        shares_val = int(eg_shares)
+                                    else:
+                                        flow_signed = -float(eg_flow_amt)
+                                        shares_val = int(eg_shares)
                                     for i, x in enumerate(fund["records"]):
                                         if x["id"] == r["id"]:
                                             fund["records"][i] = {
-                                                "id": r["id"], "date_gregorian": giso,
+                                                "id": r["id"],
+                                                "date_gregorian": giso,
                                                 "date_jalali": jd.strftime("%Y/%m/%d"),
-                                                "quantity": er_qty,
-                                                "unit_price": er_price,
-                                                "ounce_price_usd": er_ounce,
-                                                "usd_rate_used": er_rate,
-                                                "note": er_note.strip()}
+                                                "quantity": eg_qty,
+                                                "unit_price": eg_price,
+                                                "ounce_price_usd": eg_ounce,
+                                                "usd_rate_used": eg_usd if eg_usd > 0 else r.get("usd_rate_used", 0),
+                                                "note": eg_note.strip(),
+                                                "money_inflow_milliard_rial": flow_signed,
+                                                "shares_traded": shares_val,
+                                            }
                                             break
+                                    sync_usd_rates_to_gold_funds(data)
                                     st.session_state.data = data
                                     st.session_state[f"edit_open_gold_{r['id']}"] = False
-                                    bump_version(gvk)
+                                    bump_version(vk)
                                     save_all(data)
                                     st.rerun()
 
-            with st.expander("🗑️ حذف کل صندوق"):
-                if st.button("حذف صندوق", key=f"del_fund_{fund['id']}", use_container_width=True):
+            with st.expander(f"🗑️ حذف صندوق {fund['name']}"):
+                if st.button(f"حذف کامل صندوق", key=f"del_fund_{fund['id']}", use_container_width=True):
                     data["gold_funds"] = [x for x in data["gold_funds"] if x["id"] != fund["id"]]
                     _cleanup_synthetic_pairs(data, {f"gold:{fund['id']}"})
                     st.session_state.data = data
                     save_all(data)
                     st.rerun()
+            st.divider()
 
-# ================== جفت مصنوعی ==================
-elif selected == "synthetic":
-    render_synthetic_page(data, _dark)
-
-# ================== بازده ماهانه ==================
-elif selected == "monthly":
-    render_monthly_returns_page(data)
-
-# ================== تنظیمات ==================
-elif selected == "settings":
-    render_settings_page(data)
-
-# ================== دارایی اختصاصی ==================
+# ================== 📦 صفحه جزئیات دارایی ==================
 elif selected.startswith("asset_"):
-    asset_id = selected.replace("asset_", "", 1)
+    asset_id = selected.split("_", 1)[1]
     asset = next((a for a in assets if a["id"] == asset_id), None)
     if not asset:
         st.error("دارایی یافت نشد.")
     else:
-        st.header(f"{asset_overview_emoji(asset)} {asset['name']}")
-        rate, _ = get_current_usd_rate(data)
-        value, usd_val, latest = compute_asset_value(asset, rate)
+        st.header(f'{asset_overview_emoji(asset)} {asset["name"]}')
+        st.caption(f"ارز: {currency_label(asset['currency'])} | ایجاد: {asset.get('created_at_jalali', '—')}")
+
+        rate, rate_date = get_current_usd_rate(data)
+        value, usd_val, latest_rec = compute_asset_value(asset, rate)
+
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("💰 ارزش", f"{fmt_num(value)} {currency_label(asset['currency'])}" if value else "—")
+        c1.metric(f"💰 ارزش فعلی ({currency_label(asset['currency'])})", fmt_num(value) if value else "—")
         c2.metric("💵 معادل دلاری", f"${fmt_num(usd_val, max_dec=2)}" if usd_val else "—")
-        c3.metric("📅 آخرین بروز", latest["date_jalali"] if latest else "—")
-        c4.metric("📋 تعداد رکورد", len(asset.get("records", [])))
+        c3.metric("📋 تعداد رکورد", len(asset.get("records", [])))
+        c4.metric("📅 آخرین بروزرسانی", latest_rec["date_jalali"] if latest_rec else "—")
 
-        with st.container(border=True):
-            st.subheader("➕ ثبت رکورد جدید")
-            if rate is None:
-                st.warning("⚠️ ابتدا نرخ دلار را در صفحه «💵 دلار» ثبت کنید.")
-            else:
-                with st.form(f"add_record_{asset['id']}", clear_on_submit=True):
-                    rc1, rc2, rc3, rc4 = st.columns([2, 2, 2, 3])
-                    r_date = rc1.text_input("تاریخ (شمسی)", value=today_jalali_str())
-                    _last_q, _last_p = 0.0, 0.0
-                    _sorted_recs = sorted(asset.get("records", []),
-                                          key=lambda x: x.get("date_gregorian", ""), reverse=True)
-                    if _sorted_recs:
-                        _last_q = float(_sorted_recs[0].get("quantity", 0) or 0)
-                        _last_p = float(_sorted_recs[0].get("unit_price", 0) or 0)
-                    r_qty = rc2.number_input("تعداد", min_value=0.0, format="%.10g",
-                                             step=1.0, value=_last_q)
-                    _p_fmt = "%.0f" if asset["currency"] == "IRR" else "%.4f"
-                    _p_step = 1000.0 if asset["currency"] == "IRR" else 1.0
-                    r_price = rc3.number_input("قیمت واحد", min_value=0.0,
-                                               format=_p_fmt, step=_p_step, value=_last_p)
-                    r_note = rc4.text_input("توضیح")
-                    if st.form_submit_button("💾 ثبت", use_container_width=True):
-                        jd = parse_jalali(r_date)
-                        if jd and r_qty > 0 and r_price > 0:
-                            giso = jalali_to_gregorian_iso(jd, datetime.now().strftime("%H:%M"))
-                            asset.setdefault("records", []).append({
-                                "id": _short_id(), "date_gregorian": giso,
-                                "date_jalali": jd.strftime("%Y/%m/%d"),
-                                "quantity": r_qty, "unit_price": r_price,
-                                "note": r_note.strip()})
-                            st.session_state.data = data
-                            save_all(data)
-                            st.rerun()
-                        else:
-                            st.error("تاریخ معتبر و مقادیر > 0 لازم است.")
+        _records = asset.get("records", [])
 
-        records = asset.get("records", [])
-        if len(records) >= 2:
-            st.subheader("📈 نمودار مقایسه‌ای (نرمال‌شده به ۱۰۰)")
-            st.caption(
-                "خطوط اصلی: قیمت ریالی و معادل دلاری دارایی. "
-                "خطوط مرجع (چینقطه‌چین): 💵 نرخ دلار و 🥇 انس طلا — "
-                "اگر خط دلاری دارایی زیر خط دلار حرکت کند، افت قیمت فقط ناشی از رشد دلار بوده است. "
-                "🥇 انس طلا از رکوردهای صندوق‌های طلا استخراج می‌شود."
+        # 🧠 اوسیلاتور پول هوشمند
+        render_smo_section(_records, _dark, currency=asset["currency"], data=data)
+
+        # نمودار قیمت ساده
+        if len(_records) >= 2:
+            st.markdown("---")
+            st.markdown("**📈 نمودار قیمت**")
+            _sorted_recs = sorted(_records, key=lambda r: r.get("date_gregorian", ""))
+            _dates = [r["date_jalali"] for r in _sorted_recs]
+            _prices = [float(r.get("unit_price", 0) or 0) for r in _sorted_recs]
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(
+                x=_dates, y=_prices, mode="lines+markers",
+                name="قیمت واحد", line=dict(color="#3b82f6", width=3),
+                marker=dict(size=7),
+                hovertemplate="%{x}<br>قیمت: %{y:,.4f}<extra></extra>",
+            ))
+            fig.update_layout(
+                height=360,
+                font=dict(family="Vazirmatn, Tahoma", size=12, color="#e6edf3" if _dark else "#1f2937"),
+                paper_bgcolor="rgba(0,0,0,0)" if _dark else "white",
+                plot_bgcolor="rgba(0,0,0,0)" if _dark else "white",
+                hovermode="x unified",
+                margin=dict(t=20, b=20, l=10, r=10),
+                yaxis=dict(title=f"قیمت ({currency_label(asset['currency'])})"),
+                xaxis=dict(title="تاریخ"),
             )
+            st.plotly_chart(fig, use_container_width=True)
 
-            _sorted_chart = sorted(records, key=lambda x: x.get("date_gregorian", ""))
-
-            # تاریخچه انس طلا از همه صندوق‌ها
-            _ounce_hist = []
-            for _f in data.get("gold_funds", []):
-                for _r in _f.get("records", []):
-                    _oz = float(_r.get("ounce_price_usd", 0) or 0)
-                    _dt = _r.get("date_gregorian", "")[:10]
-                    if _oz > 0 and _dt:
-                        _ounce_hist.append((_dt, _oz))
-            _ounce_hist.sort(key=lambda x: x[0])
-
-            def _val_on(hist, date_str):
-                v = None
-                for _d, _val in hist:
-                    if _d <= date_str:
-                        v = _val
-                    else:
-                        break
-                return v
-
-            _valid_rows = []
-            for _r in _sorted_chart:
-                _unit = float(_r.get("unit_price", 0) or 0)
-                if _unit <= 0:
-                    continue
-                _date = _r.get("date_gregorian", "")[:10]
-                _rate_at_date = _rate_at(data, _date) if _date else rate
-                _ounce_at_date = _val_on(_ounce_hist, _date) if _date else None
-
+        # افزودن رکورد جدید
+        with st.expander("➕ افزودن رکورد جدید", expanded=(len(_records) == 0)):
+            with st.form(f"add_asset_record_{asset['id']}", clear_on_submit=True):
+                c1, c2, c3 = st.columns(3)
+                date_str = c1.text_input("تاریخ (شمسی)", value=today_jalali_str(), key=f"ar_date_{asset['id']}")
+                qty = c2.number_input("تعداد", min_value=0.0, format="%.10g", step=1.0, key=f"ar_qty_{asset['id']}")
                 if asset["currency"] == "IRR":
-                    _irr_price = _unit
-                    _usd_price = (_unit / _rate_at_date) if (_rate_at_date and _rate_at_date > 0) else None
+                    price = c3.number_input("قیمت واحد (ریال)", min_value=0.0, format="%.0f", step=1000.0, key=f"ar_price_{asset['id']}")
                 else:
-                    _usd_price = _unit
-                    _irr_price = (_unit * _rate_at_date) if (_rate_at_date and _rate_at_date > 0) else None
+                    price = c3.number_input("قیمت واحد (دلار)", min_value=0.0, format="%.4f", step=1.0, key=f"ar_price_{asset['id']}")
+                note = st.text_input("توضیح (اختیاری)", key=f"ar_note_{asset['id']}")
 
-                _valid_rows.append({
-                    "record": _r,
-                    "irr_price": _irr_price,
-                    "usd_price": _usd_price,
-                    "rate": _rate_at_date,
-                    "ounce": _ounce_at_date,
-                })
+                # 🧠 فیلدهای اختیاری جریان پول
+                st.divider()
+                st.markdown("**🧠 تحلیل جریان پول هوشمند (اختیاری)**")
+                fc1, fc2, fc3 = st.columns([1.6, 1.4, 1.6])
+                flow_dir = fc1.radio(
+                    "جریان پول",
+                    ["بدون داده", "🟢 ورود", "🔴 خروج"],
+                    horizontal=True,
+                    key=f"aflow_dir_{asset['id']}",
+                    help="اگر داده جریان پول ندارید، «بدون داده» را انتخاب کنید",
+                )
+                flow_amount = 0.0
+                shares_traded = 0
+                if flow_dir != "بدون داده":
+                    flow_amount = fc2.number_input(
+                        "مقدار (میلیارد ریال)",
+                        min_value=0.0, step=1.0, format="%.2f",
+                        key=f"aflow_amt_{asset['id']}",
+                    )
+                    shares_traded = fc3.number_input(
+                        "تعداد سهام معامله شده",
+                        min_value=0, step=1000, format="%d",
+                        key=f"aflow_shares_{asset['id']}",
+                    )
+                    if flow_amount > 0 and shares_traded > 0 and price > 0:
+                        net_rial = flow_amount * 1e9 * (1 if flow_dir == "🟢 ورود" else -1)
+                        price_for_calc = price
+                        if asset["currency"] == "USD" and rate:
+                            price_for_calc = price * rate
+                        trading_rial = price_for_calc * shares_traded
+                        if trading_rial > 0:
+                            ratio_pct = (net_rial / trading_rial) * 100
+                            if abs(ratio_pct) > 105:
+                                st.warning(f"⚠️ نسبت **{ratio_pct:+.1f}%** خارج از بازه منطقی [-۱۰۰, +۱۰۰] است.")
+                            else:
+                                st.caption(f"📊 نسبت جریان خام: **{ratio_pct:+.2f}%** ({flow_dir.split()[1]} پول ÷ ارزش معاملات)")
 
-            # پایه مستقل برای خطوط مرجع
-            _first_valid = None
-            _first_rate = None
-            _first_ounce = None
-            for _v in _valid_rows:
-                if _first_valid is None and _v["irr_price"] and _v["usd_price"]:
-                    _first_valid = _v
-                if _first_rate is None and _v["rate"] and _v["rate"] > 0:
-                    _first_rate = _v["rate"]
-                if _first_ounce is None and _v["ounce"] and _v["ounce"] > 0:
-                    _first_ounce = _v["ounce"]
-
-            if _first_valid is not None:
-                _dates = [_v["record"]["date_jalali"] for _v in _valid_rows]
-                _irr_idx = [
-                    (_v["irr_price"] / _first_valid["irr_price"]) * 100
-                    if _v["irr_price"] else None
-                    for _v in _valid_rows
-                ]
-                _usd_idx = [
-                    (_v["usd_price"] / _first_valid["usd_price"]) * 100
-                    if _v["usd_price"] else None
-                    for _v in _valid_rows
-                ]
-                _rate_idx = [
-                    (_v["rate"] / _first_rate) * 100
-                    if _v["rate"] and _first_rate and _first_rate > 0 else None
-                    for _v in _valid_rows
-                ]
-                _ounce_idx = [
-                    (_v["ounce"] / _first_ounce) * 100
-                    if _v["ounce"] and _first_ounce and _first_ounce > 0 else None
-                    for _v in _valid_rows
-                ]
-
-                _fig = go.Figure()
-                _fig.add_trace(go.Scatter(
-                    x=_dates, y=_irr_idx, mode="lines+markers", name="قیمت ریالی",
-                    line=dict(color="#3b82f6", width=3), marker=dict(size=7),
-                    connectgaps=False))
-                _fig.add_trace(go.Scatter(
-                    x=_dates, y=_usd_idx, mode="lines+markers", name="💵 قیمت دلاری",
-                    line=dict(color="#10b981", width=3), marker=dict(size=7),
-                    connectgaps=False))
-                if _first_rate is not None:
-                    _fig.add_trace(go.Scatter(
-                        x=_dates, y=_rate_idx, mode="lines+markers", name="💵 نرخ دلار (مرجع)",
-                       line=dict(color="#ef4444", width=2, dash="dot"),
-                        marker=dict(size=5, color="#ef4444"), connectgaps=False))
-                        
-                if _first_ounce is not None:
-                    _fig.add_trace(go.Scatter(
-                        x=_dates, y=_ounce_idx, mode="lines+markers", name="🥇 انس طلا (مرجع)",
-                         line=dict(color="#f59e0b", width=2, dash="dot"),
-                        marker=dict(size=5), connectgaps=False))
-
-                _fig.update_layout(
-                    font=dict(family="Vazirmatn, Tahoma", size=13, color="#e6edf3" if _dark else "#1f2937"),
-                    yaxis=dict(title="شاخص (پایه=۱۰۰)", tickformat=".0f"),
-                    xaxis=dict(title="تاریخ"), margin=dict(t=30, b=20),
-                    hovermode="x unified",
-                    paper_bgcolor="rgba(0,0,0,0)" if _dark else "white",
-                    plot_bgcolor="rgba(0,0,0,0)" if _dark else "white",
-                    legend=dict(orientation="h", yanchor="bottom", y=-0.25, xanchor="center", x=0.5))
-                st.plotly_chart(_fig, use_container_width=True)
-
-                _last_irr = _irr_idx[-1] if _irr_idx[-1] is not None else 100
-                _last_usd = _usd_idx[-1] if _usd_idx[-1] is not None else 100
-                _mm1, _mm2 = st.columns(2)
-                _mm1.metric("📊 تغییر قیمت ریالی", f"{_last_irr - 100:+.2f}%")
-                _mm2.metric("💵 تغییر قیمت دلاری", f"{_last_usd - 100:+.2f}%")
-
-                if _last_irr > 105 and _last_usd < 95:
-                    st.error(f"🔴 **تله دلار:** ریالی {_last_irr-100:+.1f}% رشد داشته ولی دلاری {_last_usd-100:+.1f}% افت — رشد ریالی فقط ناشی از رشد دلار بوده، نه عملکرد ذاتی دارایی.")
-                elif _last_usd > 105:
-                    st.success(f"🟢 **سود دلاری واقعی:** {_last_usd-100:+.1f}% — دارایی در برابر دلار هم رشد کرده.")
-                elif _last_usd < 95 and _last_irr > 100:
-                    st.info(f"💡 رشد ریالی ظاهری ناشی از رشد دلار بوده — معادل دلاری {_last_usd-100:+.1f}% تغییر کرده.")
-                elif abs(_last_irr - 100) < 1 and abs(_last_usd - 100) < 1:
-                    st.caption("⚪ قیمت در بازه مورد بررسی تقریباً ثابت مانده است.")
-
-                if _first_ounce is None:
-                    st.caption("ℹ️ خط انس طلا نمایش داده نمی‌شود چون هیچ صندوق طلایی با فیلد «انس» ثبت نشده است.")
-                if _first_rate is None:
-                    st.caption("ℹ️ خط دلار نمایش داده نمی‌شود چون نرخ دلاری در بازه این دارایی ثبت نشده است.")
-
-        if records:
-            st.subheader("📋 تاریخچه رکوردها")
-            sorted_recs = sorted(records, key=lambda x: x.get("date_gregorian", ""), reverse=True)
-            for rec in sorted_recs:
-                with st.container(border=True):
-                    c1, c2, c3, c4, c5, c6 = st.columns([2, 2, 2, 3, 1, 1])
-                    c1.markdown(f"📅 {rec['date_jalali']}")
-                    c2.markdown(f"**{fmt_qty(rec['quantity'])}**")
-                    c3.markdown(fmt_num(rec['unit_price']))
-                    c4.caption(f"ارزش: {fmt_num(rec['quantity']*rec['unit_price'])} {currency_label(asset['currency'])}")
-                    if c5.button("✏️", key=f"edit_btn_asset_{asset['id']}_{rec['id']}"):
-                        st.session_state[f"edit_open_asset_{rec['id']}"] = not st.session_state.get(f"edit_open_asset_{rec['id']}", False)
-                    if c6.button("🗑️", key=f"del_asset_rec_{asset['id']}_{rec['id']}"):
-                        asset["records"] = [x for x in asset["records"] if x["id"] != rec["id"]]
+                if st.form_submit_button("💾 ثبت رکورد", use_container_width=True):
+                    jd = parse_jalali(date_str)
+                    if jd is None:
+                        st.error("تاریخ نامعتبر.")
+                    elif price <= 0:
+                        st.error("قیمت باید > 0 باشد.")
+                    else:
+                        giso = jalali_to_gregorian_iso(jd, datetime.now().strftime("%H:%M"))
+                        if flow_dir == "بدون داده" or flow_amount <= 0 or shares_traded <= 0:
+                            flow_signed = None
+                            shares_val = None
+                        elif flow_dir == "🟢 ورود":
+                            flow_signed = float(flow_amount)
+                            shares_val = int(shares_traded)
+                        else:
+                            flow_signed = -float(flow_amount)
+                            shares_val = int(shares_traded)
+                        asset.setdefault("records", []).append({
+                            "id": _short_id(),
+                            "date_gregorian": giso,
+                            "date_jalali": jd.strftime("%Y/%m/%d"),
+                            "quantity": qty,
+                            "unit_price": price,
+                            "note": note.strip(),
+                            "money_inflow_milliard_rial": flow_signed,
+                            "shares_traded": shares_val,
+                        })
                         st.session_state.data = data
                         save_all(data)
                         st.rerun()
-                    if st.session_state.get(f"edit_open_asset_{rec['id']}", False):
-                        avk = f"v_asset_rec_{rec['id']}"
-                        afk = f"edit_asset_rec_{rec['id']}_v{get_version(avk)}"
-                        with st.form(afk):
-                            ec1, ec2, ec3, ec4 = st.columns([2, 2, 2, 3])
-                            er_date = ec1.text_input("تاریخ", value=rec["date_jalali"], key=f"a_ed_date_{rec['id']}")
-                            er_qty = ec2.number_input("تعداد", value=float(rec["quantity"]), min_value=0.0,
-                                                     format="%.10g", step=1.0, key=f"a_ed_qty_{rec['id']}")
-                            er_price = ec3.number_input("قیمت واحد", value=float(rec["unit_price"]),
-                                                       min_value=0.0, format="%.2f", step=1000.0,
-                                                       key=f"a_ed_price_{rec['id']}")
-                            er_note = ec4.text_input("توضیح", value=rec.get("note", ""),
-                                                    key=f"a_ed_note_{rec['id']}")
-                            if st.form_submit_button("💾 ذخیره", use_container_width=True):
-                                jd = parse_jalali(er_date)
-                                if jd and er_qty > 0 and er_price > 0:
-                                    tp = rec["date_gregorian"][11:16] if len(rec.get("date_gregorian", "")) >= 16 else "00:00"
-                                    giso = jalali_to_gregorian_iso(jd, tp)
-                                    for i, x in enumerate(asset["records"]):
-                                        if x["id"] == rec["id"]:
-                                            asset["records"][i] = {
-                                                "id": rec["id"], "date_gregorian": giso,
-                                                "date_jalali": jd.strftime("%Y/%m/%d"),
-                                                "quantity": er_qty, "unit_price": er_price,
-                                                "note": er_note.strip()}
-                                            break
-                                    st.session_state.data = data
-                                    st.session_state[f"edit_open_asset_{rec['id']}"] = False
-                                    bump_version(avk)
-                                    save_all(data)
-                                    st.rerun()
+
+        # تاریخچه رکوردها
+        if _records:
+            st.markdown("---")
+            st.markdown("**📋 تاریخچه رکوردها**")
+            hc = st.columns([1.7, 1.3, 1.5, 1.6, 1.3, 0.6, 0.6])
+            hc[0].caption("**تاریخ**")
+            hc[1].caption("**تعداد**")
+            hc[2].caption("**قیمت واحد**")
+            hc[3].caption("**ارزش**")
+            hc[4].caption("**جریان خام**")
+            hc[5].caption("**✏️**")
+            hc[6].caption("**🗑️**")
+            st.divider()
+
+            _smo_df_all = compute_smo(_records, currency=asset["currency"], data=data)
+            _smo_lookup = {}
+            if not _smo_df_all.empty:
+                for _, _row in _smo_df_all.iterrows():
+                    _smo_lookup[_row["date_greg"]] = _row["flow_pct"]
+
+            for r in reversed(sorted(_records, key=lambda x: x.get("date_gregorian", ""))):
+                _qty = float(r.get("quantity", 0) or 0)
+                _val = _qty * float(r.get("unit_price", 0) or 0)
+                rc = st.columns([1.7, 1.3, 1.5, 1.6, 1.3, 0.6, 0.6])
+                rc[0].markdown(f"📅 {r['date_jalali']}")
+                rc[1].markdown(f"**{fmt_qty(_qty)}**")
+                rc[2].markdown(fmt_num(r['unit_price']))
+                rc[3].markdown(f"**{fmt_num(_val)}**")
+
+                _flow_pct_r = _smo_lookup.get(r.get("date_gregorian", ""))
+                if _flow_pct_r is not None:
+                    _fc = "#10b981" if _flow_pct_r > 0 else "#ef4444"
+                    rc[4].markdown(f'<span style="color:{_fc};">{_flow_pct_r:+.1f}%</span>', unsafe_allow_html=True)
+                else:
+                    rc[4].markdown("—")
+
+                if rc[5].button("✏️", key=f"edit_asset_rec_{r['id']}"):
+                    st.session_state[f"edit_open_asset_rec_{r['id']}"] = not st.session_state.get(f"edit_open_asset_rec_{r['id']}", False)
+                if rc[6].button("🗑️", key=f"del_asset_rec_{r['id']}"):
+                    asset["records"] = [x for x in asset["records"] if x["id"] != r["id"]]
+                    st.session_state.data = data
+                    save_all(data)
+                    st.rerun()
+
+                # فرم ویرایش
+                if st.session_state.get(f"edit_open_asset_rec_{r['id']}", False):
+                    vk = f"v_asset_rec_{r['id']}"
+                    fk = f"edit_asset_rec_{r['id']}_v{get_version(vk)}"
+                    with st.form(fk):
+                        ec1, ec2, ec3 = st.columns(3)
+                        er_date = ec1.text_input("تاریخ", value=r.get("date_jalali", today_jalali_str()))
+                        er_qty = ec2.number_input("تعداد", value=float(r.get("quantity", 0) or 0),
+                                                  min_value=0.0, format="%.10g", step=1.0)
+                        if asset["currency"] == "IRR":
+                            er_price = ec3.number_input("قیمت واحد (ریال)", value=float(r.get("unit_price", 0) or 0),
+                                                       min_value=0.0, format="%.0f", step=1000.0)
+                        else:
+                            er_price = ec3.number_input("قیمت واحد (دلار)", value=float(r.get("unit_price", 0) or 0),
+                                                       min_value=0.0, format="%.4f", step=1.0)
+                        er_note = st.text_input("توضیح", value=r.get("note", ""))
+
+                        st.divider()
+                        st.markdown("**🧠 جریان پول (اختیاری)**")
+                        fc1, fc2, fc3 = st.columns([1.6, 1.4, 1.6])
+                        existing_flow = r.get("money_inflow_milliard_rial")
+                        if existing_flow is None:
+                            default_dir = "بدون داده"
+                        elif existing_flow > 0:
+                            default_dir = "🟢 ورود"
+                        else:
+                            default_dir = "🔴 خروج"
+                        er_flow_dir = fc1.radio(
+                            "جریان پول", ["بدون داده", "🟢 ورود", "🔴 خروج"],
+                            index=["بدون داده", "🟢 ورود", "🔴 خروج"].index(default_dir),
+                            horizontal=True, key=f"eflow_dir_a_{r['id']}",
+                        )
+                        er_flow_amt = fc2.number_input(
+                            "مقدار (میلیارد ریال)",
+                            value=abs(float(existing_flow)) if existing_flow else 0.0,
+                            min_value=0.0, step=1.0, format="%.2f",
+                            key=f"eflow_amt_a_{r['id']}",
+                        )
+                        er_shares = fc3.number_input(
+                            "تعداد سهام",
+                            value=int(r.get("shares_traded", 0) or 0),
+                            min_value=0, step=1000, format="%d",
+                            key=f"eflow_shares_a_{r['id']}",
+                        )
+                        if st.form_submit_button("💾 ذخیره", use_container_width=True):
+                            jd = parse_jalali(er_date)
+                            if jd and er_price > 0:
+                                giso = jalali_to_gregorian_iso(jd, r["date_gregorian"][11:16] if len(r.get("date_gregorian", "")) >= 16 else "00:00")
+                                if er_flow_dir == "بدون داده" or er_flow_amt <= 0 or er_shares <= 0:
+                                    flow_signed = None
+                                    shares_val = None
+                                elif er_flow_dir == "🟢 ورود":
+                                    flow_signed = float(er_flow_amt)
+                                    shares_val = int(er_shares)
+                                else:
+                                    flow_signed = -float(er_flow_amt)
+                                    shares_val = int(er_shares)
+                                for i, x in enumerate(asset["records"]):
+                                    if x["id"] == r["id"]:
+                                        asset["records"][i] = {
+                                            "id": r["id"],
+                                            "date_gregorian": giso,
+                                            "date_jalali": jd.strftime("%Y/%m/%d"),
+                                            "quantity": er_qty,
+                                            "unit_price": er_price,
+                                            "note": er_note.strip(),
+                                            "money_inflow_milliard_rial": flow_signed,
+                                            "shares_traded": shares_val,
+                                        }
+                                        break
+                                st.session_state.data = data
+                                st.session_state[f"edit_open_asset_rec_{r['id']}"] = False
+                                bump_version(vk)
+                                save_all(data)
+                                st.rerun()
+
+        # حذف دارایی
+        with st.expander(f"🗑️ حذف دارایی {asset['name']}"):
+            if st.button("حذف کامل دارایی", key=f"del_asset_from_page_{asset['id']}", use_container_width=True):
+                data["assets"] = [x for x in data["assets"] if x["id"] != asset["id"]]
+                _cleanup_synthetic_pairs(data, {f"asset:{asset['id']}"})
+                st.session_state.data = data
+                save_all(data)
+                st.session_state.pending_nav = "overview"
+                st.rerun()
+
+# ================== 🔀 صفحه جفت مصنوعی ==================
+elif selected == "synthetic":
+    render_synthetic_page(data, _dark)
+
+# ================== 📅 صفحه بازده ماهانه ==================
+elif selected == "monthly":
+    render_monthly_returns_page(data)
+
+# ================== ⚙️ صفحه تنظیمات ==================
+elif selected == "settings":
+    render_settings_page(data)
