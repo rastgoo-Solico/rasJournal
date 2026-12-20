@@ -707,37 +707,46 @@ def ounce_signal(fund, days=90):
     else: return f"🟢🟢 انس {diff:+.1f}% زیر میانگین — خرید قوی"
 
 # ================== 🧠 Smart Money Oscillator (SMO) ==================
+def _flow_pct_for_record(r, currency="IRR", data=None):
+    """محاسبه جریان خام درصدی برای یک رکورد — None اگر داده کامل نیست.
+    ورود پول (میلیارد ریال، علامت‌دار) ÷ ارزش معاملات (قیمت × تعداد سهام) × 100
+    """
+    if (r.get("money_inflow_milliard_rial") is None
+            or float(r.get("shares_traded", 0) or 0) <= 0
+            or float(r.get("unit_price", 0) or 0) <= 0
+            or not r.get("date_gregorian")):
+        return None
+    net_rial = float(r["money_inflow_milliard_rial"]) * 1e9
+    price_rial = float(r["unit_price"])
+    if currency == "USD":
+        if data is None:
+            return None
+        rate = _rate_at(data, r["date_gregorian"][:10])
+        if not rate or rate <= 0:
+            return None
+        price_rial = price_rial * rate
+    trading_rial = price_rial * float(r["shares_traded"])
+    if trading_rial <= 0:
+        return None
+    return (net_rial / trading_rial) * 100
+
 def compute_smo(records, ema_span=3, threshold=30, currency="IRR", data=None):
     """محاسبه اوسیلاتور پول هوشمند از رکوردهای دارای داده جریان پول."""
     valid = []
     for r in records:
-        if (r.get("money_inflow_milliard_rial") is not None
-                and float(r.get("shares_traded", 0) or 0) > 0
-                and float(r.get("unit_price", 0) or 0) > 0
-                and r.get("date_gregorian")):
-            net_rial = float(r["money_inflow_milliard_rial"]) * 1e9
-            price_rial = float(r["unit_price"])
-            if currency == "USD":
-                if data is None:
-                    continue
-                rate = _rate_at(data, r["date_gregorian"][:10])
-                if not rate or rate <= 0:
-                    continue
-                price_rial = price_rial * rate
-            trading_rial = price_rial * float(r["shares_traded"])
-            if trading_rial <= 0:
-                continue
-            raw_ratio = net_rial / trading_rial
-            valid.append({
-                "date": r.get("date_jalali") or r["date_gregorian"][:10],
-                "date_greg": r["date_gregorian"],
-                "price": float(r["unit_price"]),
-                "raw_ratio": raw_ratio,
-                "flow_pct": raw_ratio * 100,
-                "net_flow_billion": float(r["money_inflow_milliard_rial"]),
-                "shares": int(r["shares_traded"]),
-                "trading_value_irr": trading_rial,
-            })
+        flow_pct = _flow_pct_for_record(r, currency=currency, data=data)
+        if flow_pct is None:
+            continue
+        valid.append({
+            "date": r.get("date_jalali") or r["date_gregorian"][:10],
+            "date_greg": r["date_gregorian"],
+            "price": float(r["unit_price"]),
+            "raw_ratio": flow_pct / 100,
+            "flow_pct": flow_pct,
+            "net_flow_billion": float(r["money_inflow_milliard_rial"]),
+            "shares": int(r["shares_traded"]),
+            "trading_value_irr": float(r["unit_price"]) * float(r["shares_traded"]),
+        })
     if len(valid) < 2:
         return pd.DataFrame()
     df = pd.DataFrame(valid).sort_values("date_greg").reset_index(drop=True)
@@ -776,6 +785,19 @@ def interpret_smo_signal(df, threshold=30):
         return "🔴", f"خروج پول (SMO: {smo:+.1f})"
     else:
         return "⚪", f"خنثی (SMO: {smo:+.1f})"
+
+def _signal_from_flow_pct(flow_pct, threshold=30):
+    """تفسیر یک مقدار جریان خام منفرد."""
+    if flow_pct >= threshold:
+        return "🟢🟢 ورود پول قوی", "#10b981"
+    elif flow_pct >= threshold / 3:
+        return "🟢 ورود پول", "#10b981"
+    elif flow_pct <= -threshold:
+        return "🔴🔴 خروج پول قوی", "#ef4444"
+    elif flow_pct <= -threshold / 3:
+        return "🔴 خروج پول", "#ef4444"
+    else:
+        return "⚪ خنثی", "#6b7280"
 
 def render_smo_chart(df, dark, threshold=30):
     """نمودار اوسیلاتور: میله جریان خام + خط SMO + خط CSMO تجمعی."""
@@ -849,15 +871,80 @@ def render_smo_chart(df, dark, threshold=30):
     return fig
 
 def render_smo_section(records, dark, currency="IRR", data=None, show_help=True):
-    """رندر بخش SMO (سیگنال + نمودار + واگرایی + جدول)"""
+    """رندر بخش SMO (سیگنال + نمودار + واگرایی + جدول)
+    - 0 رکورد: هیچ چیز
+    - 1 رکورد: بازخورد بصری با نشانگر + میله تک‌نقطه + راهنما
+    - 2+ رکورد: نمودار کامل SMO
+    """
     _smo_df = compute_smo(records, currency=currency, data=data)
+
     if _smo_df.empty:
-        if any(r.get("money_inflow_milliard_rial") is not None for r in records):
-            st.info(
-                "ℹ️ برای نمایش اوسیلاتور، حداقل **۲ رکورد** با "
-                "«جریان پول» و «تعداد سهام معامله شده» وارد کنید."
-            )
+        # شمارش رکوردهای دارای داده جریان پول
+        flow_records = []
+        for r in records:
+            fp = _flow_pct_for_record(r, currency=currency, data=data)
+            if fp is not None:
+                flow_records.append((r, fp))
+
+        if len(flow_records) == 0:
+            return None
+
+        # ---- حالت تک‌رکورد: بازخورد بصری کامل ----
+        r, flow_pct = flow_records[0]
+        sig_text, sig_color = _signal_from_flow_pct(flow_pct)
+
+        st.markdown("---")
+        st.markdown("**🧠 اوسیلاتور پول هوشمند (SMO)**")
+        st.markdown(
+            f'### <span style="color:{sig_color};">{sig_text}</span> '
+            f'— جریان خام: **{flow_pct:+.2f}%**',
+            unsafe_allow_html=True,
+        )
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("📊 جریان خام", f"{flow_pct:+.2f}%")
+        c2.metric("💰 ورود/خروج خالص",
+                  f"{float(r['money_inflow_milliard_rial']):+,.0f} میلیارد ریال")
+        c3.metric("📈 تعداد سهام", f"{int(r['shares_traded']):,}")
+        c4.metric("📅 تاریخ", r.get("date_jalali", "—"))
+
+        # نمودار میله‌ای تک‌نقطه
+        fig = go.Figure()
+        fig.add_trace(go.Bar(
+            x=[r.get("date_jalali", "—")],
+            y=[flow_pct],
+            marker_color=sig_color,
+            text=[f"{flow_pct:+.2f}%"],
+            textposition="outside",
+            hovertemplate="%{x}<br>جریان خام: %{y:+.2f}%<extra></extra>",
+        ))
+        fig.add_hline(y=0, line_color="#6b7280", line_width=1)
+        fig.add_hline(y=30, line_color="#10b981", line_width=1,
+                      line_dash="dash", opacity=0.5)
+        fig.add_hline(y=-30, line_color="#ef4444", line_width=1,
+                      line_dash="dash", opacity=0.5)
+        fig.update_layout(
+            height=320,
+            font=dict(family="Vazirmatn, Tahoma", size=12,
+                      color="#e6edf3" if dark else "#1f2937"),
+            paper_bgcolor="rgba(0,0,0,0)" if dark else "white",
+            plot_bgcolor="rgba(0,0,0,0)" if dark else "white",
+            margin=dict(t=30, b=20, l=10, r=10),
+            yaxis=dict(title="جریان خام (%)", range=[-115, 115],
+                       tickformat="+.0f"),
+            xaxis=dict(title="تاریخ"),
+            showlegend=False,
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+        st.info(
+            "💡 **فقط ۱ رکورد** با داده جریان پول دارید. "
+            "برای مشاهده اوسیلاتور کامل (خط SMO + تشخیص واگرایی + CSMO تجمعی)، "
+            "حداقل **۱ رکورد دیگر** در تاریخ متفاوت با داده جریان پول ثبت کنید."
+        )
         return None
+
+    # ---- حالت ۲+ رکورد: نمودار کامل ----
     st.markdown("---")
     st.markdown("**🧠 اوسیلاتور پول هوشمند (SMO)**")
     _level, _text = interpret_smo_signal(_smo_df)
@@ -2197,7 +2284,6 @@ elif selected == "gold":
                             st.error("مقادیر باید > 0 باشند.")
                         else:
                             giso = jalali_to_gregorian_iso(jd, datetime.now().strftime("%H:%M"))
-                            # تعیین مقدار علامت‌دار
                             if flow_dir == "بدون داده" or flow_amount <= 0 or shares_traded <= 0:
                                 flow_signed = None
                                 shares_val = None
@@ -2260,7 +2346,7 @@ elif selected == "gold":
                     elif last_usd > 105:
                         st.success(f"🟢 **سود دلاری واقعی:** {last_usd-100:+.1f}%")
 
-            # 🧠 اوسیلاتور پول هوشمند
+            # 🧠 اوسیلاتور پول هوشمند (با پشتیبانی تک‌رکورد)
             render_smo_section(records, _dark, currency="IRR")
 
             if records and analytics:
@@ -2279,12 +2365,12 @@ elif selected == "gold":
                 hc[10].caption("**🗑️**")
                 st.divider()
 
-                # محاسبه SMO برای ستون جریان خام
-                _smo_df_all = compute_smo(records, currency="IRR")
+                # 🆕 محاسبه مستقیم از رکورد — مستقل از تعداد (رفع باگ)
                 _smo_lookup = {}
-                if not _smo_df_all.empty:
-                    for _, _row in _smo_df_all.iterrows():
-                        _smo_lookup[_row["date_greg"]] = _row["flow_pct"]
+                for _r in records:
+                    _fp = _flow_pct_for_record(_r, currency="IRR")
+                    if _fp is not None:
+                        _smo_lookup[_r.get("date_gregorian", "")] = _fp
 
                 for a in list(reversed(analytics)):
                     r = a["record"]
@@ -2324,11 +2410,14 @@ elif selected == "gold":
                     rc[6].markdown(f"**{fmt_num(units_for_ounce)}**" if units_for_ounce else "—")
                     rc[7].markdown(f"{usd_ret:+.1f}%" if usd_ret is not None else "—")
 
-                    # ستون جریان خام
+                    # ستون جریان خام — 🆕 با محاسبه مستقیم
                     _flow_pct_r = _smo_lookup.get(r.get("date_gregorian", ""))
                     if _flow_pct_r is not None:
                         _fc = "#10b981" if _flow_pct_r > 0 else "#ef4444"
-                        rc[8].markdown(f'<span style="color:{_fc};">{_flow_pct_r:+.1f}%</span>', unsafe_allow_html=True)
+                        rc[8].markdown(
+                            f'<span style="color:{_fc}; font-weight:600;">{_flow_pct_r:+.1f}%</span>',
+                            unsafe_allow_html=True,
+                        )
                     else:
                         rc[8].markdown("—")
 
@@ -2340,7 +2429,6 @@ elif selected == "gold":
                         save_all(data)
                         st.rerun()
 
-                    # فرم ویرایش رکورد
                     if st.session_state.get(f"edit_open_gold_{r['id']}", False):
                         vk = f"v_gold_{r['id']}"
                         fk = f"edit_gold_{r['id']}_v{get_version(vk)}"
@@ -2450,7 +2538,7 @@ elif selected.startswith("asset_"):
 
         _records = asset.get("records", [])
 
-        # 🧠 اوسیلاتور پول هوشمند
+        # 🧠 اوسیلاتور پول هوشمند (با پشتیبانی تک‌رکورد + USD)
         render_smo_section(_records, _dark, currency=asset["currency"], data=data)
 
         # نمودار قیمت ساده
@@ -2573,11 +2661,12 @@ elif selected.startswith("asset_"):
             hc[6].caption("**🗑️**")
             st.divider()
 
-            _smo_df_all = compute_smo(_records, currency=asset["currency"], data=data)
+            # 🆕 محاسبه مستقیم از رکورد — با پشتیبانی USD
             _smo_lookup = {}
-            if not _smo_df_all.empty:
-                for _, _row in _smo_df_all.iterrows():
-                    _smo_lookup[_row["date_greg"]] = _row["flow_pct"]
+            for _r in _records:
+                _fp = _flow_pct_for_record(_r, currency=asset["currency"], data=data)
+                if _fp is not None:
+                    _smo_lookup[_r.get("date_gregorian", "")] = _fp
 
             for r in reversed(sorted(_records, key=lambda x: x.get("date_gregorian", ""))):
                 _qty = float(r.get("quantity", 0) or 0)
@@ -2588,10 +2677,14 @@ elif selected.startswith("asset_"):
                 rc[2].markdown(fmt_num(r['unit_price']))
                 rc[3].markdown(f"**{fmt_num(_val)}**")
 
+                # ستون جریان خام — 🆕 با محاسبه مستقیم
                 _flow_pct_r = _smo_lookup.get(r.get("date_gregorian", ""))
                 if _flow_pct_r is not None:
                     _fc = "#10b981" if _flow_pct_r > 0 else "#ef4444"
-                    rc[4].markdown(f'<span style="color:{_fc};">{_flow_pct_r:+.1f}%</span>', unsafe_allow_html=True)
+                    rc[4].markdown(
+                        f'<span style="color:{_fc}; font-weight:600;">{_flow_pct_r:+.1f}%</span>',
+                        unsafe_allow_html=True,
+                    )
                 else:
                     rc[4].markdown("—")
 
@@ -2603,7 +2696,6 @@ elif selected.startswith("asset_"):
                     save_all(data)
                     st.rerun()
 
-                # فرم ویرایش
                 if st.session_state.get(f"edit_open_asset_rec_{r['id']}", False):
                     vk = f"v_asset_rec_{r['id']}"
                     fk = f"edit_asset_rec_{r['id']}_v{get_version(vk)}"
