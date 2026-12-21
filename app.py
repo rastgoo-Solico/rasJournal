@@ -535,6 +535,13 @@ def get_version(key):
 
 def bump_version(key): st.session_state[key] = st.session_state.get(key, 0) + 1
 
+def _last_qty_for_records(records):
+    """آخرین مقدار ثبت‌شده از رکوردها."""
+    for _r in sorted(records, key=lambda x: x.get("date_gregorian", ""), reverse=True):
+        if "quantity" in _r:
+            return float(_r.get("quantity", 0) or 0)
+    return 0.0
+
 def sync_usd_rates_to_gold_funds(data):
     rates = sorted(data.get("usd_rates", []), key=lambda x: x.get("created_at", ""))
     updated = 0; missing = 0
@@ -708,9 +715,6 @@ def ounce_signal(fund, days=90):
 
 # ================== 🧠 Smart Money Oscillator (SMO) ==================
 def _flow_pct_for_record(r, currency="IRR", data=None):
-    """محاسبه جریان خام درصدی برای یک رکورد — None اگر داده کامل نیست.
-    ورود پول (میلیارد ریال، علامت‌دار) ÷ ارزش معاملات (قیمت × تعداد سهام) × 100
-    """
     if (r.get("money_inflow_milliard_rial") is None
             or float(r.get("shares_traded", 0) or 0) <= 0
             or float(r.get("unit_price", 0) or 0) <= 0
@@ -731,7 +735,6 @@ def _flow_pct_for_record(r, currency="IRR", data=None):
     return (net_rial / trading_rial) * 100
 
 def compute_smo(records, ema_span=3, threshold=30, currency="IRR", data=None):
-    """محاسبه اوسیلاتور پول هوشمند از رکوردهای دارای داده جریان پول."""
     valid = []
     for r in records:
         flow_pct = _flow_pct_for_record(r, currency=currency, data=data)
@@ -756,7 +759,6 @@ def compute_smo(records, ema_span=3, threshold=30, currency="IRR", data=None):
     return df
 
 def _detect_smo_divergences(df, lookback=3, min_smo_change=10):
-    """تشخیص واگرایی بین روند قیمت و روند SMO."""
     df["divergence"] = None
     if len(df) < lookback + 1:
         return df
@@ -770,7 +772,6 @@ def _detect_smo_divergences(df, lookback=3, min_smo_change=10):
     return df
 
 def interpret_smo_signal(df, threshold=30):
-    """تفسیر متنی سیگنال فعلی SMO."""
     if df.empty:
         return None, None
     last = df.iloc[-1]
@@ -787,7 +788,6 @@ def interpret_smo_signal(df, threshold=30):
         return "⚪", f"خنثی (SMO: {smo:+.1f})"
 
 def _signal_from_flow_pct(flow_pct, threshold=30):
-    """تفسیر یک مقدار جریان خام منفرد."""
     if flow_pct >= threshold:
         return "🟢🟢 ورود پول قوی", "#10b981"
     elif flow_pct >= threshold / 3:
@@ -800,9 +800,7 @@ def _signal_from_flow_pct(flow_pct, threshold=30):
         return "⚪ خنثی", "#6b7280"
 
 def render_smo_chart(df, dark, threshold=30):
-    """نمودار اوسیلاتور: میله جریان خام + خط SMO + خط CSMO تجمعی."""
     fig = go.Figure()
-
     colors = ["#10b981" if v >= 0 else "#ef4444" for v in df["flow_pct"]]
     fig.add_trace(go.Bar(
         x=df["date"], y=df["flow_pct"],
@@ -824,7 +822,6 @@ def render_smo_chart(df, dark, threshold=30):
         yaxis="y2",
         hovertemplate="%{x}<br>CSMO: %{y:+.1f}<extra></extra>",
     ))
-
     fig.add_hline(y=0, line_color="#6b7280", line_width=1)
     fig.add_hline(y=threshold, line_color="#10b981",
                   line_width=1, line_dash="dash", opacity=0.6)
@@ -834,7 +831,6 @@ def render_smo_chart(df, dark, threshold=30):
                   opacity=0.07, line_width=0)
     fig.add_hrect(y0=-115, y1=-threshold, fillcolor="#ef4444",
                   opacity=0.07, line_width=0)
-
     for _, row in df[df["divergence"].notna()].iterrows():
         is_bull = row["divergence"] == "bullish"
         fig.add_trace(go.Scatter(
@@ -852,7 +848,6 @@ def render_smo_chart(df, dark, threshold=30):
                 f"<br>SMO: %{{y:+.2f}}<extra></extra>"
             ),
         ))
-
     text_col = "#e6edf3" if dark else "#1f2937"
     fig.update_layout(
         height=420,
@@ -871,28 +866,17 @@ def render_smo_chart(df, dark, threshold=30):
     return fig
 
 def render_smo_section(records, dark, currency="IRR", data=None, show_help=True):
-    """رندر بخش SMO (سیگنال + نمودار + واگرایی + جدول)
-    - 0 رکورد: هیچ چیز
-    - 1 رکورد: بازخورد بصری با نشانگر + میله تک‌نقطه + راهنما
-    - 2+ رکورد: نمودار کامل SMO
-    """
     _smo_df = compute_smo(records, currency=currency, data=data)
-
     if _smo_df.empty:
-        # شمارش رکوردهای دارای داده جریان پول
         flow_records = []
         for r in records:
             fp = _flow_pct_for_record(r, currency=currency, data=data)
             if fp is not None:
                 flow_records.append((r, fp))
-
         if len(flow_records) == 0:
             return None
-
-        # ---- حالت تک‌رکورد: بازخورد بصری کامل ----
         r, flow_pct = flow_records[0]
         sig_text, sig_color = _signal_from_flow_pct(flow_pct)
-
         st.markdown("---")
         st.markdown("**🧠 اوسیلاتور پول هوشمند (SMO)**")
         st.markdown(
@@ -900,15 +884,12 @@ def render_smo_section(records, dark, currency="IRR", data=None, show_help=True)
             f'— جریان خام: **{flow_pct:+.2f}%**',
             unsafe_allow_html=True,
         )
-
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("📊 جریان خام", f"{flow_pct:+.2f}%")
         c2.metric("💰 ورود/خروج خالص",
                   f"{float(r['money_inflow_milliard_rial']):+,.0f} میلیارد ریال")
         c3.metric("📈 تعداد سهام", f"{int(r['shares_traded']):,}")
         c4.metric("📅 تاریخ", r.get("date_jalali", "—"))
-
-        # نمودار میله‌ای تک‌نقطه
         fig = go.Figure()
         fig.add_trace(go.Bar(
             x=[r.get("date_jalali", "—")],
@@ -936,15 +917,12 @@ def render_smo_section(records, dark, currency="IRR", data=None, show_help=True)
             showlegend=False,
         )
         st.plotly_chart(fig, use_container_width=True)
-
         st.info(
             "💡 **فقط ۱ رکورد** با داده جریان پول دارید. "
             "برای مشاهده اوسیلاتور کامل (خط SMO + تشخیص واگرایی + CSMO تجمعی)، "
             "حداقل **۱ رکورد دیگر** در تاریخ متفاوت با داده جریان پول ثبت کنید."
         )
         return None
-
-    # ---- حالت ۲+ رکورد: نمودار کامل ----
     st.markdown("---")
     st.markdown("**🧠 اوسیلاتور پول هوشمند (SMO)**")
     _level, _text = interpret_smo_signal(_smo_df)
@@ -958,7 +936,6 @@ def render_smo_section(records, dark, currency="IRR", data=None, show_help=True)
             "**CSMO** = مجموع تجمعی جریان (مثل OBV) — روند بلندمدت را نشان می‌دهد."
         )
     st.plotly_chart(render_smo_chart(_smo_df, dark), use_container_width=True)
-
     _divs = _smo_df[_smo_df["divergence"].notna()]
     if not _divs.empty:
         _last = _divs.iloc[-1]
@@ -972,7 +949,6 @@ def render_smo_section(records, dark, currency="IRR", data=None, show_help=True)
                 f"📉 **واگرایی نزولی** در {_last['date']} — "
                 f"قیمت صعودی ولی جریان پول نزولی (احتمال توزیع)"
             )
-
     with st.expander("📊 جدول جزئیات SMO"):
         _tbl = _smo_df[["date", "price", "net_flow_billion", "shares",
                        "flow_pct", "smo", "csmo"]].copy()
@@ -2215,11 +2191,7 @@ elif selected == "gold":
                     st.warning("⚠️ ابتدا نرخ دلار را در صفحه «💵 دلار» ثبت کنید.")
                 else:
                     st.caption(f"نرخ دلار فعلی: **{usd_rate_current:,.0f} ریال** ({usd_rate_date})")
-                    _last_qty = 0.0
-                    for _r in sorted(records, key=lambda x: x.get("date_gregorian", ""), reverse=True):
-                        if "quantity" in _r:
-                            _last_qty = float(_r.get("quantity", 0) or 0)
-                            break
+                    _last_qty = _last_qty_for_records(records)
                     cg1, cg2, cg3, cg4 = st.columns([2, 1.6, 2, 2])
                     g_date = cg1.text_input("تاریخ (شمسی)", value=today_jalali_str(), key=f"gdate_{fund['id']}")
                     g_qty = cg2.number_input("مقدار (تعداد واحد)", min_value=0.0, format="%.10g",
@@ -2237,44 +2209,43 @@ elif selected == "gold":
                             total_usd = total_val / usd_rate_current if usd_rate_current > 0 else 0
                             st.info(f"🏦 **هولدینگ:** {fmt_qty(g_qty)} واحد = **{fmt_num(total_val)} ریال** (~${total_usd:,.2f})")
 
-                    # 🧠 فیلدهای اختیاری جریان پول هوشمند
+                    # 🧠 فیلدهای جریان پول — همیشه نمایان (رفع باگ)
                     st.divider()
                     st.markdown("**🧠 تحلیل جریان پول هوشمند (اختیاری)**")
+                    st.caption("اگر داده‌ای ندارید، گزینه «بدون داده» را انتخاب کرده و مقادیر را صفر بگذارید.")
                     fc1, fc2, fc3 = st.columns([1.6, 1.4, 1.6])
                     flow_dir = fc1.radio(
                         "جریان پول",
                         ["بدون داده", "🟢 ورود", "🔴 خروج"],
                         horizontal=True,
                         key=f"flow_dir_{fund['id']}",
-                        help="اگر داده جریان پول ندارید، «بدون داده» را انتخاب کنید",
                     )
-                    flow_amount = 0.0
-                    shares_traded = 0
-                    if flow_dir != "بدون داده":
-                        flow_amount = fc2.number_input(
-                            "مقدار (میلیارد ریال)",
-                            min_value=0.0, step=1.0, format="%.2f",
-                            key=f"flow_amt_{fund['id']}",
-                        )
-                        shares_traded = fc3.number_input(
-                            "تعداد سهام معامله شده",
-                            min_value=0, step=1000, format="%d",
-                            key=f"flow_shares_{fund['id']}",
-                        )
-                        if flow_amount > 0 and shares_traded > 0 and g_price > 0:
-                            net_rial = flow_amount * 1e9 * (1 if flow_dir == "🟢 ورود" else -1)
-                            trading_rial = g_price * shares_traded
-                            ratio_pct = (net_rial / trading_rial) * 100
-                            if abs(ratio_pct) > 105:
-                                st.warning(
-                                    f"⚠️ نسبت **{ratio_pct:+.1f}%** خارج از بازه منطقی [-۱۰۰, +۱۰۰] است. "
-                                    "بررسی کنید: آیا مقدار ورود پول و تعداد سهام درست وارد شده؟"
-                                )
-                            else:
-                                st.caption(
-                                    f"📊 نسبت جریان خام: **{ratio_pct:+.2f}%** "
-                                    f"({flow_dir.split()[1]} پول ÷ ارزش معاملات)"
-                                )
+                    flow_amount = fc2.number_input(
+                        "مقدار (میلیارد ریال)",
+                        min_value=0.0, step=1.0, format="%.2f",
+                        key=f"flow_amt_{fund['id']}",
+                        help="۰ اگر داده ندارید",
+                    )
+                    shares_traded = fc3.number_input(
+                        "تعداد سهام معامله شده",
+                        min_value=0, step=1000, format="%d",
+                        key=f"flow_shares_{fund['id']}",
+                        help="۰ اگر داده ندارید",
+                    )
+                    if flow_dir != "بدون داده" and flow_amount > 0 and shares_traded > 0 and g_price > 0:
+                        net_rial = flow_amount * 1e9 * (1 if flow_dir == "🟢 ورود" else -1)
+                        trading_rial = g_price * shares_traded
+                        ratio_pct = (net_rial / trading_rial) * 100
+                        if abs(ratio_pct) > 105:
+                            st.warning(
+                                f"⚠️ نسبت **{ratio_pct:+.1f}%** خارج از بازه منطقی [-۱۰۰, +۱۰۰] است. "
+                                "بررسی کنید: آیا مقدار ورود پول و تعداد سهام درست وارد شده؟"
+                            )
+                        else:
+                            st.caption(
+                                f"📊 نسبت جریان خام: **{ratio_pct:+.2f}%** "
+                                f"({flow_dir.split()[1]} پول ÷ ارزش معاملات)"
+                            )
 
                     if st.button("💾 ثبت رکورد", key=f"gsave_{fund['id']}", use_container_width=True):
                         jd = parse_jalali(g_date)
@@ -2305,10 +2276,11 @@ elif selected == "gold":
                             sync_usd_rates_to_gold_funds(data)
                             st.session_state.data = data
                             save_all(data)
+                            # 🆕 gqty هم پاک می‌شود تا auto-fill درست کار کند
                             for k in [f"gdate_{fund['id']}", f"gprice_{fund['id']}",
                                       f"gounce_{fund['id']}", f"gnote_{fund['id']}",
                                       f"flow_dir_{fund['id']}", f"flow_amt_{fund['id']}",
-                                      f"flow_shares_{fund['id']}"]:
+                                      f"flow_shares_{fund['id']}", f"gqty_{fund['id']}"]:
                                 st.session_state.pop(k, None)
                             st.rerun()
 
@@ -2346,7 +2318,6 @@ elif selected == "gold":
                     elif last_usd > 105:
                         st.success(f"🟢 **سود دلاری واقعی:** {last_usd-100:+.1f}%")
 
-            # 🧠 اوسیلاتور پول هوشمند (با پشتیبانی تک‌رکورد)
             render_smo_section(records, _dark, currency="IRR")
 
             if records and analytics:
@@ -2365,7 +2336,6 @@ elif selected == "gold":
                 hc[10].caption("**🗑️**")
                 st.divider()
 
-                # 🆕 محاسبه مستقیم از رکورد — مستقل از تعداد (رفع باگ)
                 _smo_lookup = {}
                 for _r in records:
                     _fp = _flow_pct_for_record(_r, currency="IRR")
@@ -2410,7 +2380,6 @@ elif selected == "gold":
                     rc[6].markdown(f"**{fmt_num(units_for_ounce)}**" if units_for_ounce else "—")
                     rc[7].markdown(f"{usd_ret:+.1f}%" if usd_ret is not None else "—")
 
-                    # ستون جریان خام — 🆕 با محاسبه مستقیم
                     _flow_pct_r = _smo_lookup.get(r.get("date_gregorian", ""))
                     if _flow_pct_r is not None:
                         _fc = "#10b981" if _flow_pct_r > 0 else "#ef4444"
@@ -2448,6 +2417,7 @@ elif selected == "gold":
 
                             st.divider()
                             st.markdown("**🧠 جریان پول (اختیاری)**")
+                            st.caption("اگر داده‌ای ندارید، گزینه «بدون داده» را انتخاب کرده و مقادیر را صفر بگذارید.")
                             fc1, fc2, fc3 = st.columns([1.6, 1.4, 1.6])
                             existing_flow = r.get("money_inflow_milliard_rial")
                             if existing_flow is None:
@@ -2504,6 +2474,8 @@ elif selected == "gold":
                                     sync_usd_rates_to_gold_funds(data)
                                     st.session_state.data = data
                                     st.session_state[f"edit_open_gold_{r['id']}"] = False
+                                    # 🆕 gqty را هم پاک می‌کنیم تا auto-fill با آخرین مقدار به‌روز باشد
+                                    st.session_state.pop(f"gqty_{fund['id']}", None)
                                     bump_version(vk)
                                     save_all(data)
                                     st.rerun()
@@ -2538,10 +2510,8 @@ elif selected.startswith("asset_"):
 
         _records = asset.get("records", [])
 
-        # 🧠 اوسیلاتور پول هوشمند (با پشتیبانی تک‌رکورد + USD)
         render_smo_section(_records, _dark, currency=asset["currency"], data=data)
 
-        # نمودار قیمت ساده
         if len(_records) >= 2:
             st.markdown("---")
             st.markdown("**📈 نمودار قیمت**")
@@ -2567,54 +2537,56 @@ elif selected.startswith("asset_"):
             )
             st.plotly_chart(fig, use_container_width=True)
 
-        # افزودن رکورد جدید
+        # افزودن رکورد جدید — 🆕 auto-fill تعداد + فیلدهای جریان پول همیشه نمایان
         with st.expander("➕ افزودن رکورد جدید", expanded=(len(_records) == 0)):
+            _last_qty_asset = _last_qty_for_records(_records)
             with st.form(f"add_asset_record_{asset['id']}", clear_on_submit=True):
                 c1, c2, c3 = st.columns(3)
                 date_str = c1.text_input("تاریخ (شمسی)", value=today_jalali_str(), key=f"ar_date_{asset['id']}")
-                qty = c2.number_input("تعداد", min_value=0.0, format="%.10g", step=1.0, key=f"ar_qty_{asset['id']}")
+                qty = c2.number_input("تعداد", min_value=0.0, format="%.10g", step=1.0,
+                                      value=_last_qty_asset, key=f"ar_qty_{asset['id']}",
+                                      help="آخرین مقدار ثبت‌شده به‌صورت خودکار پر می‌شود")
                 if asset["currency"] == "IRR":
                     price = c3.number_input("قیمت واحد (ریال)", min_value=0.0, format="%.0f", step=1000.0, key=f"ar_price_{asset['id']}")
                 else:
                     price = c3.number_input("قیمت واحد (دلار)", min_value=0.0, format="%.4f", step=1.0, key=f"ar_price_{asset['id']}")
                 note = st.text_input("توضیح (اختیاری)", key=f"ar_note_{asset['id']}")
 
-                # 🧠 فیلدهای اختیاری جریان پول
+                # 🧠 فیلدهای جریان پول — همیشه نمایان (رفع باگ)
                 st.divider()
                 st.markdown("**🧠 تحلیل جریان پول هوشمند (اختیاری)**")
+                st.caption("اگر داده‌ای ندارید، گزینه «بدون داده» را انتخاب کرده و مقادیر را صفر بگذارید.")
                 fc1, fc2, fc3 = st.columns([1.6, 1.4, 1.6])
                 flow_dir = fc1.radio(
                     "جریان پول",
                     ["بدون داده", "🟢 ورود", "🔴 خروج"],
                     horizontal=True,
                     key=f"aflow_dir_{asset['id']}",
-                    help="اگر داده جریان پول ندارید، «بدون داده» را انتخاب کنید",
                 )
-                flow_amount = 0.0
-                shares_traded = 0
-                if flow_dir != "بدون داده":
-                    flow_amount = fc2.number_input(
-                        "مقدار (میلیارد ریال)",
-                        min_value=0.0, step=1.0, format="%.2f",
-                        key=f"aflow_amt_{asset['id']}",
-                    )
-                    shares_traded = fc3.number_input(
-                        "تعداد سهام معامله شده",
-                        min_value=0, step=1000, format="%d",
-                        key=f"aflow_shares_{asset['id']}",
-                    )
-                    if flow_amount > 0 and shares_traded > 0 and price > 0:
-                        net_rial = flow_amount * 1e9 * (1 if flow_dir == "🟢 ورود" else -1)
-                        price_for_calc = price
-                        if asset["currency"] == "USD" and rate:
-                            price_for_calc = price * rate
-                        trading_rial = price_for_calc * shares_traded
-                        if trading_rial > 0:
-                            ratio_pct = (net_rial / trading_rial) * 100
-                            if abs(ratio_pct) > 105:
-                                st.warning(f"⚠️ نسبت **{ratio_pct:+.1f}%** خارج از بازه منطقی [-۱۰۰, +۱۰۰] است.")
-                            else:
-                                st.caption(f"📊 نسبت جریان خام: **{ratio_pct:+.2f}%** ({flow_dir.split()[1]} پول ÷ ارزش معاملات)")
+                flow_amount = fc2.number_input(
+                    "مقدار (میلیارد ریال)",
+                    min_value=0.0, step=1.0, format="%.2f",
+                    key=f"aflow_amt_{asset['id']}",
+                    help="۰ اگر داده ندارید",
+                )
+                shares_traded = fc3.number_input(
+                    "تعداد سهام معامله شده",
+                    min_value=0, step=1000, format="%d",
+                    key=f"aflow_shares_{asset['id']}",
+                    help="۰ اگر داده ندارید",
+                )
+                if flow_dir != "بدون داده" and flow_amount > 0 and shares_traded > 0 and price > 0:
+                    net_rial = flow_amount * 1e9 * (1 if flow_dir == "🟢 ورود" else -1)
+                    price_for_calc = price
+                    if asset["currency"] == "USD" and rate:
+                        price_for_calc = price * rate
+                    trading_rial = price_for_calc * shares_traded
+                    if trading_rial > 0:
+                        ratio_pct = (net_rial / trading_rial) * 100
+                        if abs(ratio_pct) > 105:
+                            st.warning(f"⚠️ نسبت **{ratio_pct:+.1f}%** خارج از بازه منطقی [-۱۰۰, +۱۰۰] است.")
+                        else:
+                            st.caption(f"📊 نسبت جریان خام: **{ratio_pct:+.2f}%** ({flow_dir.split()[1]} پول ÷ ارزش معاملات)")
 
                 if st.form_submit_button("💾 ثبت رکورد", use_container_width=True):
                     jd = parse_jalali(date_str)
@@ -2645,9 +2617,10 @@ elif selected.startswith("asset_"):
                         })
                         st.session_state.data = data
                         save_all(data)
+                        # 🆕 ar_qty را پاک کن تا auto-fill درست کار کند
+                        st.session_state.pop(f"ar_qty_{asset['id']}", None)
                         st.rerun()
 
-        # تاریخچه رکوردها
         if _records:
             st.markdown("---")
             st.markdown("**📋 تاریخچه رکوردها**")
@@ -2661,7 +2634,6 @@ elif selected.startswith("asset_"):
             hc[6].caption("**🗑️**")
             st.divider()
 
-            # 🆕 محاسبه مستقیم از رکورد — با پشتیبانی USD
             _smo_lookup = {}
             for _r in _records:
                 _fp = _flow_pct_for_record(_r, currency=asset["currency"], data=data)
@@ -2677,7 +2649,6 @@ elif selected.startswith("asset_"):
                 rc[2].markdown(fmt_num(r['unit_price']))
                 rc[3].markdown(f"**{fmt_num(_val)}**")
 
-                # ستون جریان خام — 🆕 با محاسبه مستقیم
                 _flow_pct_r = _smo_lookup.get(r.get("date_gregorian", ""))
                 if _flow_pct_r is not None:
                     _fc = "#10b981" if _flow_pct_r > 0 else "#ef4444"
@@ -2714,6 +2685,7 @@ elif selected.startswith("asset_"):
 
                         st.divider()
                         st.markdown("**🧠 جریان پول (اختیاری)**")
+                        st.caption("اگر داده‌ای ندارید، گزینه «بدون داده» را انتخاب کرده و مقادیر را صفر بگذارید.")
                         fc1, fc2, fc3 = st.columns([1.6, 1.4, 1.6])
                         existing_flow = r.get("money_inflow_milliard_rial")
                         if existing_flow is None:
@@ -2767,11 +2739,12 @@ elif selected.startswith("asset_"):
                                         break
                                 st.session_state.data = data
                                 st.session_state[f"edit_open_asset_rec_{r['id']}"] = False
+                                # 🆕 ar_qty را هم پاک کن
+                                st.session_state.pop(f"ar_qty_{asset['id']}", None)
                                 bump_version(vk)
                                 save_all(data)
                                 st.rerun()
 
-        # حذف دارایی
         with st.expander(f"🗑️ حذف دارایی {asset['name']}"):
             if st.button("حذف کامل دارایی", key=f"del_asset_from_page_{asset['id']}", use_container_width=True):
                 data["assets"] = [x for x in data["assets"] if x["id"] != asset["id"]]
