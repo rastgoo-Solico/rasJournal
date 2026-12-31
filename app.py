@@ -1,3 +1,8 @@
+"""
+داشبورد مالی - فایل یکپارچه نهایی
+شامل: نمای کلی، دارایی‌ها، صندوق طلا، دلار، جفت مصنوعی، بازده ماهانه،
+پیشنهاد معامله، خروجی داده‌ها، تنظیمات
+"""
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -5,6 +10,7 @@ import plotly.graph_objects as go
 import json
 import os
 import re
+import io
 import requests
 import base64
 import gzip
@@ -28,21 +34,18 @@ DEFAULT_NAV_ICONS = {
 NAV_LABELS = {
     "overview": "نمای کلی", "journal": "افزودن دارایی", "usd": "دلار (تتر)",
     "gold": "صندوق‌های طلا", "synthetic": "جفت مصنوعی",
-    "monthly": "بازده ماهانه", "trade": "پیشنهاد معامله", "settings": "تنظیمات",
+    "monthly": "بازده ماهانه", "trade": "پیشنهاد معامله",
+    "export": "خروجی داده‌ها", "settings": "تنظیمات",
 }
 NAV_EMOJI = {
     "overview": "📊", "journal": "➕", "usd": "💵", "gold": "🥇",
-    "synthetic": "🔀", "monthly": "📅", "trade": "🎯", "settings": "⚙️",
+    "synthetic": "🔀", "monthly": "📅", "trade": "🎯",
+    "export": "📤", "settings": "⚙️",
 }
 
-# ================== ماهیت دارایی ==================
 ASSET_TYPES = {
-    "stock": "📈 سهام",
-    "commodity": "🛢️ کالا",
-    "sector_fund": "📊 صندوق بخشی",
-    "currency": "💱 ارز",
-    "commodity_fund": "🥇 صندوق کالا",
-    "other": "📌 سایر",
+    "stock": "📈 سهام", "commodity": "🛢️ کالا", "sector_fund": "📊 صندوق بخشی",
+    "currency": "💱 ارز", "commodity_fund": "🥇 صندوق کالا", "other": "📌 سایر",
 }
 
 FALLBACK_ICONS = [
@@ -241,6 +244,23 @@ def _apply_chart_style(fig, dark, height=360):
         margin=dict(t=30, b=20, l=10, r=10),
         hovermode="x unified",
     )
+    return fig
+
+def optimize_xaxis(fig, n_points, tickangle=-45):
+    """بهینه‌سازی چگالی برچسب‌های محور X بر اساس تعداد نقاط"""
+    if n_points <= 6:
+        nticks = n_points
+    elif n_points <= 15:
+        nticks = 8
+    elif n_points <= 30:
+        nticks = 10
+    elif n_points <= 60:
+        nticks = 12
+    elif n_points <= 180:
+        nticks = 12
+    else:
+        nticks = 10
+    fig.update_xaxes(nticks=nticks, tickangle=tickangle, tickfont=dict(size=10))
     return fig
 
 def _cleanup_synthetic_pairs(data, removed_instrument_ids):
@@ -699,6 +719,13 @@ def build_portfolio_timeline(data):
         except Exception: jd = d
         rows.append({"date_gregorian": d, "date_jalali": jd, "total_irr": t_irr, "total_usd": t_usd})
     return pd.DataFrame(rows)
+
+def filter_timeline_by_days(timeline_df, days):
+    """فیلتر تایم‌لاین بر اساس N روز آخر"""
+    if days is None or timeline_df.empty:
+        return timeline_df
+    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    return timeline_df[timeline_df["date_gregorian"] >= cutoff].copy()
 
 def render_html_table(df, dark=False):
     bg_head = "#161b22" if dark else "#f3f4f6"
@@ -1510,6 +1537,7 @@ def render_synthetic_page(data, dark):
             fill="tozeroy"))
         fig.update_layout(yaxis_title="نسبت", xaxis_title="تاریخ")
         _apply_chart_style(fig, dark, height=400)
+        optimize_xaxis(fig, len(frame))
         st.plotly_chart(fig, use_container_width=True)
         fig2 = go.Figure()
         fig2.add_trace(go.Scatter(
@@ -1528,6 +1556,7 @@ def render_synthetic_page(data, dark):
                 marker={"size": 5}))
         fig2.update_layout(yaxis_title="شاخص (پایه = ۱۰۰)")
         _apply_chart_style(fig2, dark, height=380)
+        optimize_xaxis(fig2, len(frame))
         st.plotly_chart(fig2, use_container_width=True)
         if has_usd:
             last_ratio_change = frame["ratio_index"].iloc[-1] - 100
@@ -1969,10 +1998,11 @@ def render_trade_pair_signal_tab(instruments, dark):
             paper_bgcolor="rgba(0,0,0,0)" if dark else "white",
             plot_bgcolor="rgba(0,0,0,0)" if dark else "white",
             hovermode="x unified",
-            margin=dict(t=30, b=20, l=10, r=80),
+            margin=dict(t=30, b=60, l=10, r=80),
             yaxis=dict(title=f"نسبت {left_inst['label']} ÷ {right_inst['label']}"),
             xaxis=dict(title="تاریخ"),
         )
+        optimize_xaxis(fig, len(df_chart))
         st.plotly_chart(fig, use_container_width=True)
         st.caption("خطوط نقطه‌چین ±۲σ = نواحی غیرعادی. برگشت به میانگین محتمل است، "
                    "ولی مومنتوم قوی می‌تواند هفته‌ها در این ناحیه بماند.")
@@ -2130,80 +2160,261 @@ def render_trade_suggestion_page(data, dark):
     with t4:
         render_trade_summary_tab(instruments, dark)
 
-# ================== گرید آیکون ==================
-def _icon_grid_picker(prefix, current, on_save):
-    icons = load_fa_icons()
-    all_cats = set()
-    for ic in icons:
-        for c in ic.get("categories", []): all_cats.add(c)
-    cat_order = [k for k in CATEGORY_LABELS.keys() if k in all_cats]
-    cat_order += sorted([c for c in all_cats if c not in CATEGORY_LABELS])
-    cat_options = ["__all__"] + cat_order
-    c1, c2 = st.columns([2, 3])
-    cat = c1.selectbox("📂 دسته", cat_options,
-                       format_func=lambda x: "🌐 همه" if x == "__all__" else CATEGORY_LABELS.get(x, x),
-                       key=f"{prefix}_cat")
-    s = c2.text_input("🔍", key=f"{prefix}_search", placeholder="جستجو...", label_visibility="collapsed")
-    filtered = icons if cat == "__all__" else [i for i in icons if cat in i.get("categories", [])]
-    if s:
-        q = s.lower()
-        filtered = [i for i in filtered if q in i["label"].lower() or q in i["class"].lower()]
-    per_page = 48; total = len(filtered)
-    pages = max(1, (total + per_page - 1) // per_page)
-    pk = f"{prefix}_page"; catk = f"{prefix}_cat_prev"
-    if catk not in st.session_state or st.session_state[catk] != cat:
-        st.session_state[pk] = 0; st.session_state[catk] = cat
-    if st.session_state.get(pk, 0) >= pages: st.session_state[pk] = 0
-    page = st.session_state.get(pk, 0)
-    display = filtered[page * per_page:(page + 1) * per_page]
-    st.caption(f"**{total}** آیکون — صفحه **{page + 1}** از **{pages}**")
-    if total == 0: st.info("آیکونی یافت نشد."); return
-    for row in range(0, len(display), 8):
-        cols = st.columns(8)
-        for j, ic in enumerate(display[row:row + 8]):
-            with cols[j]:
-                is_cur = (ic["class"] == current)
-                border = "3px solid #22c55e" if is_cur else "1px solid #e5e7eb"
-                st.markdown(
-                    f'<div style="text-align:center; padding:10px 4px; border:{border}; '
-                    f'border-radius:8px; margin-bottom:4px; background:#f9fafb;">'
-                    f'<i class="fa-solid {ic["class"]}" style="font-size:1.6rem; color:#3b82f6;"></i></div>',
-                    unsafe_allow_html=True)
-                lbl = "✅" if is_cur else "انتخاب"
-                if st.button(lbl, key=f"{prefix}_btn_{ic['class']}", use_container_width=True, disabled=is_cur):
-                    on_save(ic["class"]); st.rerun()
-    if pages > 1:
-        pc1, pc2, pc3 = st.columns([1, 2, 1])
-        with pc1:
-            if st.button("◀ قبلی", key=f"{prefix}_prev", use_container_width=True, disabled=(page == 0)):
-                st.session_state[pk] = page - 1; st.rerun()
-        with pc2:
-            st.markdown(f'<div style="text-align:center; padding-top:8px; font-weight:600;">صفحه {page + 1} / {pages}</div>', unsafe_allow_html=True)
-        with pc3:
-            if st.button("بعدی ▶", key=f"{prefix}_next", use_container_width=True, disabled=(page >= pages - 1)):
-                st.session_state[pk] = page + 1; st.rerun()
+# ================== 📤 خروجی داده‌ها ==================
+def _safe_sheet_name(name):
+    clean = re.sub(r'[\\/*?:\[\]]', '_', str(name))
+    return clean[:31] or "Sheet"
 
-def _emoji_grid_picker(prefix, current, on_save):
-    EMOJIS = ["📁", "🪙", "💎", "👑", "💰", "💵", "💴", "💶", "💷", "🏦",
-              "🏠", "🏢", "🚗", "🚚", "📈", "📊", "📉", "⚡", "🔥", "💧",
-              "🌾", "🏭", "🎁", "🥇", "🥈", "🥉", "🌱", "💼", "🏪", "🧾",
-              "🏷️", "⚖️", "🛡️", "⛽", "🔐", "👛", "💲", "₿", "Ξ", "📦",
-              "🎯", "🎨", "🌍", "⭐", "❤️", "💡", "🔑", "🎓", "🎵", "🎮"]
-    for row in range(0, len(EMOJIS), 10):
-        cols = st.columns(10)
-        for j, em in enumerate(EMOJIS[row:row + 10]):
-            with cols[j]:
-                is_cur = (em == current)
-                lbl = f"{'✅' if is_cur else ''}{em}"
-                if st.button(lbl, key=f"{prefix}_em_{row + j}", use_container_width=True):
-                    on_save(em); st.rerun()
-    st.divider()
-    c1, c2 = st.columns([3, 1])
-    custom = c1.text_input("ایموجی دلخواه", value=current or "", max_chars=8, key=f"{prefix}_custom")
-    if c2.button("💾 ذخیره", key=f"{prefix}_save_custom", use_container_width=True):
-        on_save(custom.strip()[:8]); st.rerun()
-    if st.button("🔄 خودکار", key=f"{prefix}_clear", use_container_width=True):
-        on_save(""); st.rerun()
+def generate_excel_export(data, sections):
+    """تولید فایل اکسل از بخش‌های انتخابی"""
+    output = io.BytesIO()
+    rate, _ = get_current_usd_rate(data)
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        if "summary" in sections:
+            rows = []
+            for a in data.get("assets", []):
+                value, usd_val, rec = compute_asset_value(a, rate)
+                rows.append({
+                    "نام": a["name"],
+                    "نوع": ASSET_TYPES.get(a.get("asset_type"), "—") if a.get("asset_type") else "—",
+                    "ارز": currency_label(a["currency"]),
+                    "تعداد": rec["quantity"] if rec else 0,
+                    "قیمت واحد": rec["unit_price"] if rec else 0,
+                    "ارزش": value,
+                    "معادل دلاری": usd_val,
+                    "آخرین تاریخ": rec["date_jalali"] if rec else "—",
+                })
+            for f in data.get("gold_funds", []):
+                value_irr, value_usd, latest = compute_gold_fund_value(f, rate)
+                rows.append({
+                    "نام": f["name"], "نوع": "صندوق طلا", "ارز": "ریال",
+                    "تعداد": float(latest.get("quantity", 0) or 0) if latest else 0,
+                    "قیمت واحد": float(latest["unit_price"]) if latest else 0,
+                    "ارزش": value_irr, "معادل دلاری": value_usd,
+                    "آخرین تاریخ": latest.get("date_jalali", "—") if latest else "—",
+                })
+            if rows:
+                pd.DataFrame(rows).to_excel(writer, sheet_name="خلاصه", index=False)
+        if "assets" in sections:
+            for a in data.get("assets", []):
+                if a.get("records"):
+                    df = pd.DataFrame(a["records"])
+                    cols = [c for c in ["date_jalali", "quantity", "unit_price", "note",
+                                        "money_inflow_milliard_rial", "shares_traded"]
+                            if c in df.columns]
+                    if cols:
+                        df[cols].to_excel(writer, sheet_name=_safe_sheet_name(f"دارایی_{a['name']}"), index=False)
+        if "gold" in sections:
+            for f in data.get("gold_funds", []):
+                if f.get("records"):
+                    df = pd.DataFrame(f["records"])
+                    cols = [c for c in ["date_jalali", "quantity", "unit_price",
+                                        "ounce_price_usd", "usd_rate_used", "note",
+                                        "money_inflow_milliard_rial", "shares_traded"]
+                            if c in df.columns]
+                    if cols:
+                        df[cols].to_excel(writer, sheet_name=_safe_sheet_name(f"طلا_{f['name']}"), index=False)
+        if "usd" in sections and data.get("usd_rates"):
+            df = pd.DataFrame(data["usd_rates"])
+            cols = [c for c in ["created_at_jalali", "rate", "note"] if c in df.columns]
+            if cols:
+                df[cols].to_excel(writer, sheet_name="نرخ_دلار", index=False)
+        if "synthetic" in sections and data.get("synthetic_pairs"):
+            df = pd.DataFrame(data["synthetic_pairs"])
+            cols = [c for c in ["name", "left", "right", "created_at"] if c in df.columns]
+            if cols:
+                df[cols].to_excel(writer, sheet_name="جفت_مصنوعی", index=False)
+        if "market_caps" in sections:
+            mc_rows = []
+            for a in data.get("assets", []):
+                for mc in a.get("market_caps", []):
+                    mc_rows.append({
+                        "دارایی": a["name"], "تاریخ": mc.get("date_jalali", ""),
+                        "کل سهام": mc.get("total_shares", 0),
+                        "شناوری %": mc.get("free_float_pct", 0),
+                        "توضیح": mc.get("note", ""),
+                    })
+            if mc_rows:
+                pd.DataFrame(mc_rows).to_excel(writer, sheet_name="مارکت_کپ", index=False)
+    return output.getvalue()
+
+def _df_to_html_table(df, title):
+    html = f'<div class="section"><h2>{title}</h2><table><thead><tr>'
+    for col in df.columns:
+        html += f'<th>{col}</th>'
+    html += '</tr></thead><tbody>'
+    for _, row in df.iterrows():
+        html += '<tr>'
+        for val in row:
+            html += f'<td>{val}</td>'
+        html += '</tr>'
+    html += '</tbody></table></div>'
+    return html
+
+def generate_html_export(data, sections):
+    """تولید گزارش HTML (قابل چاپ به PDF در مرورگر)"""
+    rate, rate_date = get_current_usd_rate(data)
+    html_parts = ["""<!DOCTYPE html>
+<html dir="rtl" lang="fa"><head><meta charset="UTF-8">
+<title>گزارش مالی</title>
+<style>
+@page { size: A4 landscape; margin: 1cm; }
+body { font-family: 'Vazirmatn', Tahoma, sans-serif; direction: rtl; font-size: 10pt; color: #1f2937; }
+h1 { color: #1e40af; border-bottom: 2px solid #1e40af; padding-bottom: 8px; }
+h2 { color: #1e40af; margin-top: 20px; font-size: 13pt; }
+table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 9pt; }
+th, td { border: 1px solid #cbd5e1; padding: 5px 8px; text-align: right; }
+th { background: #eff6ff; font-weight: bold; }
+tr:nth-child(even) { background: #f8fafc; }
+.section { page-break-inside: avoid; margin-bottom: 16px; }
+.meta { color: #6b7280; font-size: 9pt; margin-bottom: 16px; }
+</style></head><body>"""]
+    html_parts.append("<h1>📊 گزارش مالی</h1>")
+    html_parts.append(
+        f'<div class="meta">تاریخ تولید: {today_jalali_str()} | '
+        f'نرخ دلار: {fmt_num(rate) if rate else "—"} ریال ({rate_date or "—"})</div>'
+    )
+    if "summary" in sections:
+        rows = []
+        for a in data.get("assets", []):
+            value, usd_val, rec = compute_asset_value(a, rate)
+            rows.append({
+                "نام": a["name"],
+                "نوع": ASSET_TYPES.get(a.get("asset_type"), "—") if a.get("asset_type") else "—",
+                "تعداد": fmt_num(rec["quantity"]) if rec else "—",
+                "قیمت واحد": fmt_num(rec["unit_price"]) if rec else "—",
+                "ارزش": f"{fmt_num(value)} {currency_label(a['currency'])}" if value else "—",
+                "معادل دلاری": f"${fmt_num(usd_val, max_dec=2)}" if usd_val else "—",
+                "آخرین تاریخ": rec["date_jalali"] if rec else "—",
+            })
+        for f in data.get("gold_funds", []):
+            value_irr, value_usd, latest = compute_gold_fund_value(f, rate)
+            rows.append({
+                "نام": f["name"], "نوع": "صندوق طلا",
+                "تعداد": fmt_num(latest.get("quantity", 0)) if latest else "—",
+                "قیمت واحد": fmt_num(latest["unit_price"]) if latest else "—",
+                "ارزش": f"{fmt_num(value_irr)} ریال" if value_irr else "—",
+                "معادل دلاری": f"${fmt_num(value_usd, max_dec=2)}" if value_usd else "—",
+                "آخرین تاریخ": latest.get("date_jalali", "—") if latest else "—",
+            })
+        if rows:
+            html_parts.append(_df_to_html_table(pd.DataFrame(rows), "خلاصه دارایی‌ها"))
+    if "assets" in sections:
+        for a in data.get("assets", []):
+            if a.get("records"):
+                df = pd.DataFrame(a["records"])
+                cols = [c for c in ["date_jalali", "quantity", "unit_price", "note"] if c in df.columns]
+                df = df[cols].copy()
+                df.columns = ["تاریخ", "تعداد", "قیمت واحد", "توضیح"][:len(cols)]
+                html_parts.append(_df_to_html_table(df.iloc[::-1], f"📁 {a['name']}"))
+    if "gold" in sections:
+        for f in data.get("gold_funds", []):
+            if f.get("records"):
+                df = pd.DataFrame(f["records"])
+                cols = [c for c in ["date_jalali", "quantity", "unit_price",
+                                    "ounce_price_usd", "usd_rate_used", "note"]
+                        if c in df.columns]
+                df = df[cols].copy()
+                new_names = {"date_jalali": "تاریخ", "quantity": "تعداد",
+                             "unit_price": "قیمت واحد", "ounce_price_usd": "انس",
+                             "usd_rate_used": "نرخ دلار", "note": "توضیح"}
+                df.columns = [new_names.get(c, c) for c in cols]
+                html_parts.append(_df_to_html_table(df.iloc[::-1], f"🥇 {f['name']}"))
+    if "usd" in sections and data.get("usd_rates"):
+        df = pd.DataFrame(data["usd_rates"])
+        cols = [c for c in ["created_at_jalali", "rate", "note"] if c in df.columns]
+        df = df[cols].copy()
+        df.columns = ["تاریخ", "نرخ (ریال)", "توضیح"][:len(cols)]
+        html_parts.append(_df_to_html_table(df.iloc[::-1], "💵 نرخ دلار"))
+    if "market_caps" in sections:
+        mc_rows = []
+        for a in data.get("assets", []):
+            for mc in a.get("market_caps", []):
+                mc_rows.append({
+                    "دارایی": a["name"], "تاریخ": mc.get("date_jalali", ""),
+                    "کل سهام": f"{float(mc.get('total_shares', 0)):,.0f}",
+                    "شناوری %": f"{float(mc.get('free_float_pct', 0)):.1f}%",
+                    "توضیح": mc.get("note", ""),
+                })
+        if mc_rows:
+            html_parts.append(_df_to_html_table(pd.DataFrame(mc_rows), "📈 مارکت کپ"))
+    html_parts.append("</body></html>")
+    return "".join(html_parts).encode("utf-8")
+
+def render_export_page(data):
+    st.header("📤 خروجی داده‌ها")
+    st.caption(
+        "داده‌ها را برای تحلیل هوش مصنوعی یا متخصص به فرمت اکسل یا HTML "
+        "(قابل چاپ به PDF از مرورگر) دانلود کنید."
+    )
+    section_options = {
+        "summary": "📊 خلاصه دارایی‌ها",
+        "assets": "📁 جزئیات دارایی‌ها",
+        "gold": "🥇 صندوق‌های طلا",
+        "usd": "💵 نرخ دلار",
+        "synthetic": "🔀 جفت‌های مصنوعی",
+        "market_caps": "📈 مارکت کپ",
+    }
+    st.markdown("### 📋 انتخاب بخش‌ها")
+    selected_sections = []
+    _cols = st.columns(3)
+    for i, (key, label) in enumerate(section_options.items()):
+        with _cols[i % 3]:
+            if st.checkbox(label, value=True, key=f"export_{key}"):
+                selected_sections.append(key)
+    if not selected_sections:
+        st.warning("حداقل یک بخش را انتخاب کنید.")
+        return
+    st.markdown("---")
+    st.markdown("### 📥 دانلود")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**📊 فرمت اکسل (Excel)**")
+        st.caption("برای تحلیل داده‌ای و هوش مصنوعی — شامل همه فیلدها")
+        try:
+            import openpyxl  # noqa: F401
+            excel_bytes = generate_excel_export(data, selected_sections)
+            st.download_button(
+                "📥 دانلود اکسل",
+                data=excel_bytes,
+                file_name=f"financial_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True, key="download_excel",
+            )
+        except ImportError:
+            st.error("کتابخانه openpyxl نصب نیست. `pip install openpyxl`")
+        except Exception as e:
+            st.error(f"خطا: {e}")
+    with c2:
+        st.markdown("**📄 فرمت HTML (قابل چاپ به PDF)**")
+        st.caption("در مرورگر باز کنید و Ctrl+P → Save as PDF (فارسی کامل)")
+        try:
+            html_bytes = generate_html_export(data, selected_sections)
+            st.download_button(
+                "📥 دانلود HTML",
+                data=html_bytes,
+                file_name=f"financial_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html",
+                mime="text/html", use_container_width=True,
+                key="download_html",
+            )
+        except Exception as e:
+            st.error(f"خطا: {e}")
+    st.markdown("---")
+    st.markdown("### 📊 پیش‌نمایش خلاصه")
+    _rate, _ = get_current_usd_rate(data)
+    _rows = []
+    for a in data.get("assets", []):
+        value, usd_val, rec = compute_asset_value(a, _rate)
+        _rows.append({
+            "نام": a["name"],
+            "ارزش": f"{fmt_num(value)} {currency_label(a['currency'])}" if value else "—",
+            "معادل دلاری": f"${fmt_num(usd_val, max_dec=2)}" if usd_val else "—",
+            "آخرین تاریخ": rec["date_jalali"] if rec else "—",
+        })
+    if _rows:
+        render_html_table(pd.DataFrame(_rows), dark=_dark)
+    else:
+        st.info("داده‌ای برای پیش‌نمایش وجود ندارد.")
 
 # ================== مقداردهی ==================
 if "data" not in st.session_state:
@@ -2276,7 +2487,7 @@ with st.sidebar:
 
 # ================== ناوبری ==================
 nav_options = (
-    ["overview", "journal", "usd", "gold", "synthetic", "monthly", "trade"]
+    ["overview", "journal", "usd", "gold", "synthetic", "monthly", "trade", "export"]
     + [f"asset_{a['id']}" for a in assets]
     + ["settings"]
 )
@@ -2288,6 +2499,7 @@ nav_labels = {
     "synthetic": f"{NAV_EMOJI['synthetic']} {NAV_LABELS['synthetic']}",
     "monthly": f"{NAV_EMOJI['monthly']} {NAV_LABELS['monthly']}",
     "trade": f"{NAV_EMOJI['trade']} {NAV_LABELS['trade']}",
+    "export": f"{NAV_EMOJI['export']} {NAV_LABELS['export']}",
     "settings": f"{NAV_EMOJI['settings']} {NAV_LABELS['settings']}",
 }
 for a in assets: nav_labels[f"asset_{a['id']}"] = f"{asset_overview_emoji(a)} {a['name']}"
@@ -2530,7 +2742,7 @@ def render_settings_page(data):
 
 # ================== صفحه نمای کلی ==================
 if selected == "overview":
-    st.header("📊 نمای کلی دارایی‌ها")
+    st.header("🥧 نمای کلی دارایی‌ها")
     rate, _ = get_current_usd_rate(data)
     gold_funds = data.get("gold_funds", [])
     if not assets and not gold_funds:
@@ -2568,7 +2780,8 @@ if selected == "overview":
             total_grams = total_usd / ounce * 31.1035
             st.metric("🥇 ارزش به گرم طلا", f"{total_grams:,.2f} گرم",
                       help=f"قدرت خرید واقعی نسبت به طلای جهانی (اونس ${ounce:,.0f})")
-        st.subheader("🥧 ترکیب")
+        # ⬇️ آیکون «ترکیب» به آیکون مالی (کیف‌پول) تغییر یافت
+        st.subheader("💼 ترکیب")
         pie_df = df.dropna(subset=["معادل_دلاری"]); pie_df = pie_df[pie_df["معادل_دلاری"] > 0]
         if not pie_df.empty:
             fig = px.pie(pie_df, values="معادل_دلاری", names="دارایی", hole=0.4,
@@ -2580,25 +2793,49 @@ if selected == "overview":
                              plot_bgcolor="rgba(0,0,0,0)" if _dark else "white")
             st.plotly_chart(fig, use_container_width=True)
         st.subheader("📈 روند رشد")
+        growth_range_options = {
+            "۳۰ روز": 30, "۶۰ روز": 60, "۹۰ روز": 90,
+            "۶ ماه": 180, "۱ سال": 365, "همه": None,
+        }
+        _gc1, _ = st.columns([1, 3])
+        with _gc1:
+            selected_growth_range = st.selectbox(
+                "بازه زمانی", list(growth_range_options.keys()),
+                index=1, key="growth_range_select",
+                help="بازه نمایش روند رشد (پیش‌فرض: ۶۰ روز آخر)",
+            )
+        growth_days = growth_range_options[selected_growth_range]
         timeline = build_portfolio_timeline(data)
+        timeline = filter_timeline_by_days(timeline, growth_days)
         if len(timeline) >= 2:
-            for metric_key, title, color in [("total_usd", "💵 ارزش به دلار", "#3b82f6"), ("total_irr", "🇮🇷 ارزش به ریال", "#10b981")]:
+            for metric_key, title, color in [
+                ("total_usd", "💵 ارزش به دلار", "#3b82f6"),
+                ("total_irr", "🇮🇷 ارزش به ریال", "#10b981"),
+            ]:
                 fig = px.line(timeline, x="date_jalali", y=metric_key, markers=True,
-                             labels={"date_jalali": "تاریخ", metric_key: title}, color_discrete_sequence=[color])
+                             labels={"date_jalali": "تاریخ", metric_key: title},
+                             color_discrete_sequence=[color])
                 fig.update_traces(line=dict(width=3), marker=dict(size=7))
-                fig.update_layout(font=dict(family="Vazirmatn, Tahoma", size=13, color="#e6edf3" if _dark else "#1f2937"),
-                                 yaxis=dict(tickformat=",.0f"), xaxis=dict(title="تاریخ"),
-                                 margin=dict(t=30, b=20), hovermode="x unified",
-                                 paper_bgcolor="rgba(0,0,0,0)" if _dark else "white",
-                                 plot_bgcolor="rgba(0,0,0,0)" if _dark else "white",
-                                 title=dict(text=title, font=dict(size=14)))
+                optimize_xaxis(fig, len(timeline))
+                fig.update_layout(
+                    font=dict(family="Vazirmatn, Tahoma", size=13,
+                              color="#e6edf3" if _dark else "#1f2937"),
+                    yaxis=dict(tickformat=",.0f"), xaxis=dict(title="تاریخ"),
+                    margin=dict(t=30, b=60), hovermode="x unified",
+                    paper_bgcolor="rgba(0,0,0,0)" if _dark else "white",
+                    plot_bgcolor="rgba(0,0,0,0)" if _dark else "white",
+                    title=dict(text=title, font=dict(size=14)),
+                )
                 st.plotly_chart(fig, use_container_width=True)
             fu, lu = timeline["total_usd"].iloc[0], timeline["total_usd"].iloc[-1]
             fi, li = timeline["total_irr"].iloc[0], timeline["total_irr"].iloc[-1]
             g1, g2 = st.columns(2)
             g1.metric("تغییر دلاری", f"${lu:,.2f}", delta=f"{lu-fu:+,.2f}")
             g2.metric("تغییر ریالی", f"{li:,.0f}", delta=f"{li-fi:+,.0f}")
-        else: st.info("حداقل دو رکورد لازم است.")
+        elif len(timeline) > 0:
+            st.info(f"در بازه «{selected_growth_range}» حداقل دو رکورد لازم است.")
+        else:
+            st.info("در بازه انتخابی داده‌ای وجود ندارد. بازه بزرگ‌تری انتخاب کنید.")
         st.subheader("📋 جدول دارایی‌ها")
         disp = df.copy()
         disp["تعداد"] = disp["تعداد"].apply(fmt_num)
@@ -2704,6 +2941,7 @@ elif selected == "usd":
                          margin=dict(t=20, b=20),
                          paper_bgcolor="rgba(0,0,0,0)" if _dark else "white",
                          plot_bgcolor="rgba(0,0,0,0)" if _dark else "white")
+        optimize_xaxis(fig, len(chart_df))
         st.plotly_chart(fig, use_container_width=True)
         st.subheader("📋 تاریخچه")
         for r in reversed(sorted_r):
@@ -2987,11 +3225,12 @@ elif selected == "gold":
                     fig.update_layout(
                         font=dict(family="Vazirmatn, Tahoma", size=13, color="#e6edf3" if _dark else "#1f2937"),
                         yaxis=dict(title="شاخص (پایه=۱۰۰)", tickformat=".0f"),
-                        xaxis=dict(title="تاریخ"), margin=dict(t=30, b=20),
+                        xaxis=dict(title="تاریخ"), margin=dict(t=30, b=60),
                         hovermode="x unified",
                         paper_bgcolor="rgba(0,0,0,0)" if _dark else "white",
                         plot_bgcolor="rgba(0,0,0,0)" if _dark else "white",
                         legend=dict(orientation="h", yanchor="bottom", y=-0.25, xanchor="center", x=0.5))
+                    optimize_xaxis(fig, len(valid))
                     st.plotly_chart(fig, use_container_width=True)
                     last_irr = irr_index[-1]
                     last_usd = usd_index[-1]
@@ -3150,7 +3389,7 @@ elif selected == "gold":
                     _save_and_rerun(data)
             st.divider()
 
-# ================== 📦 صفحه جزئیات دارایی (بازنویسی‌شده با مارکت کپ + مالکیت + بازه تاریخی) ==================
+# ================== 📦 صفحه جزئیات دارایی ==================
 elif selected.startswith("asset_"):
     asset_id = selected.split("_", 1)[1]
     asset = next((a for a in assets if a["id"] == asset_id), None)
@@ -3158,13 +3397,11 @@ elif selected.startswith("asset_"):
         st.error("دارایی یافت نشد.")
     else:
         st.header(f'{asset_overview_emoji(asset)} {asset["name"]}')
-
         asset_type = asset.get("asset_type")
         type_label = ASSET_TYPES.get(asset_type, "📌 تعیین نشده") if asset_type else "📌 تعیین نشده"
         st.caption(f"**ماهیت:** {type_label} | **ارز:** {currency_label(asset['currency'])} "
                    f"| **ایجاد:** {asset.get('created_at_jalali', '—')}")
 
-        # ---------- ویرایش ماهیت ----------
         with st.expander("🎯 ویرایش ماهیت دارایی"):
             type_keys = list(ASSET_TYPES.keys())
             current_idx = type_keys.index(asset_type) if asset_type in type_keys else type_keys.index("other")
@@ -3182,25 +3419,20 @@ elif selected.startswith("asset_"):
         rate, rate_date = get_current_usd_rate(data)
         value, usd_val, latest_rec = compute_asset_value(asset, rate)
 
-        # ---------- مارکت کپ و شناوری ----------
         with st.expander("📊 مارکت کپ و شناوری", expanded=bool(asset.get("market_caps"))):
             current_mc = get_current_market_cap(asset)
             if current_mc:
                 total_shares = float(current_mc.get("total_shares", 0) or 0)
                 free_float_pct = float(current_mc.get("free_float_pct", 0) or 0)
-
                 c1, c2, c3, c4 = st.columns(4)
                 c1.metric("📊 کل سهام", f"{total_shares:,.0f}",
                           help=f"ثبت‌شده از {current_mc.get('date_jalali', '—')}")
                 c2.metric("🔓 شناوری", f"{free_float_pct:.1f}%")
-
                 if latest_rec:
                     last_price = float(latest_rec.get("unit_price", 0) or 0)
                     mc_value = total_shares * last_price
                     float_value = total_shares * free_float_pct / 100 * last_price
-
                     c3.metric("💰 مارکت کپ", f"{fmt_num(mc_value)} {currency_label(asset['currency'])}")
-
                     ownership = compute_ownership_pct(latest_rec.get("quantity", 0), current_mc)
                     if ownership is not None:
                         float_ownership = (ownership / (free_float_pct / 100)) if free_float_pct > 0 else None
@@ -3208,7 +3440,6 @@ elif selected.startswith("asset_"):
                         if float_ownership is not None:
                             help_txt += f" | معادل {float_ownership:.4f}% از شناوری"
                         c4.metric("🎯 مالکیت شما", f"{ownership:.4f}%", help=help_txt)
-
                     caption_parts = []
                     if rate and rate > 0 and asset["currency"] == "IRR":
                         caption_parts.append(f"💵 مارکت کپ دلاری: **${fmt_num(mc_value / rate, max_dec=0)}**")
@@ -3264,7 +3495,6 @@ elif selected.startswith("asset_"):
                             asset["market_caps"] = [x for x in asset["market_caps"] if x["id"] != mc["id"]]
                             _save_and_rerun(data)
 
-        # ---------- متریک‌های اصلی ----------
         c1, c2, c3, c4 = st.columns(4)
         c1.metric(f"💰 ارزش فعلی ({currency_label(asset['currency'])})",
                   fmt_num(value) if value else "—")
@@ -3275,34 +3505,53 @@ elif selected.startswith("asset_"):
         _records = asset.get("records", [])
         render_smo_section(_records, _dark, currency=asset["currency"], data=data)
 
-        # ---------- نمودار قیمت ----------
+        # ---------- نمودار قیمت با انتخاب بازه ----------
         if len(_records) >= 2:
             st.markdown("---")
             st.markdown("**📈 نمودار قیمت**")
+            chart_range_options = {
+                "۳۰ روز": 30, "۶۰ روز": 60, "۹۰ روز": 90,
+                "۶ ماه": 180, "۱ سال": 365, "همه": None,
+            }
+            _cr1, _ = st.columns([1, 3])
+            with _cr1:
+                selected_chart_range = st.selectbox(
+                    "بازه زمانی نمودار", list(chart_range_options.keys()),
+                    index=1, key=f"chart_range_{asset['id']}",
+                    help="بازه نمایش نمودار قیمت (پیش‌فرض: ۶۰ روز آخر)",
+                )
+            chart_days = chart_range_options[selected_chart_range]
             _sorted_recs = sorted(_records, key=lambda r: (r.get("date_gregorian", ""), r.get("id", "")))
-            _dates = [r["date_jalali"] for r in _sorted_recs]
-            _prices = [float(r.get("unit_price", 0) or 0) for r in _sorted_recs]
-            fig = go.Figure()
-            fig.add_trace(go.Scatter(
-                x=_dates, y=_prices, mode="lines+markers",
-                name="قیمت واحد", line=dict(color="#3b82f6", width=3),
-                marker=dict(size=7),
-                hovertemplate="%{x}<br>قیمت: %{y:,.4f}<extra></extra>",
-            ))
-            fig.update_layout(
-                height=360,
-                font=dict(family="Vazirmatn, Tahoma", size=12,
-                          color="#e6edf3" if _dark else "#1f2937"),
-                paper_bgcolor="rgba(0,0,0,0)" if _dark else "white",
-                plot_bgcolor="rgba(0,0,0,0)" if _dark else "white",
-                hovermode="x unified",
-                margin=dict(t=20, b=20, l=10, r=10),
-                yaxis=dict(title=f"قیمت ({currency_label(asset['currency'])})"),
-                xaxis=dict(title="تاریخ"),
-            )
-            st.plotly_chart(fig, use_container_width=True)
+            if chart_days is not None:
+                _cutoff = (datetime.now() - timedelta(days=chart_days)).strftime("%Y-%m-%d")
+                _sorted_recs = [r for r in _sorted_recs if r.get("date_gregorian", "")[:10] >= _cutoff]
 
-        # ---------- افزودن رکورد ----------
+            if len(_sorted_recs) < 2:
+                st.info(f"در بازه «{selected_chart_range}» حداقل دو رکورد لازم است. بازه بزرگ‌تری انتخاب کنید.")
+            else:
+                _dates = [r["date_jalali"] for r in _sorted_recs]
+                _prices = [float(r.get("unit_price", 0) or 0) for r in _sorted_recs]
+                fig = go.Figure()
+                fig.add_trace(go.Scatter(
+                    x=_dates, y=_prices, mode="lines+markers",
+                    name="قیمت واحد", line=dict(color="#3b82f6", width=3),
+                    marker=dict(size=7),
+                    hovertemplate="%{x}<br>قیمت: %{y:,.4f}<extra></extra>",
+                ))
+                optimize_xaxis(fig, len(_sorted_recs))
+                fig.update_layout(
+                    height=360,
+                    font=dict(family="Vazirmatn, Tahoma", size=12,
+                              color="#e6edf3" if _dark else "#1f2937"),
+                    paper_bgcolor="rgba(0,0,0,0)" if _dark else "white",
+                    plot_bgcolor="rgba(0,0,0,0)" if _dark else "white",
+                    hovermode="x unified",
+                    margin=dict(t=20, b=60, l=10, r=10),
+                    yaxis=dict(title=f"قیمت ({currency_label(asset['currency'])})"),
+                    xaxis=dict(title="تاریخ"),
+                )
+                st.plotly_chart(fig, use_container_width=True)
+
         with st.expander("➕ افزودن رکورد جدید", expanded=(len(_records) == 0)):
             _last_qty_asset = _last_qty_for_records(_records)
             with st.form(f"add_asset_record_{asset['id']}", clear_on_submit=True):
@@ -3378,27 +3627,22 @@ elif selected.startswith("asset_"):
                         st.session_state.pop(f"ar_qty_{asset['id']}", None)
                         _save_and_rerun(data)
 
-        # ---------- تاریخچه با فیلتر بازه + ستون‌های جدید ----------
         if _records:
             st.markdown("---")
             st.markdown("**📋 تاریخچه رکوردها**")
-
             range_options = {"۷ روز": 7, "۱۴ روز": 14, "۳۰ روز": 30, "۶۰ روز": 60,
                              "۹۰ روز": 90, "۱۸۰ روز": 180, "همه": None}
             fc1, fc2 = st.columns([1, 4])
             selected_range = fc1.selectbox("بازه تاریخی", list(range_options.keys()),
                                            index=2, key=f"asset_range_{asset['id']}")
             days = range_options[selected_range]
-
             if days is not None:
                 cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
                 filtered_records = [r for r in _records
                                     if r.get("date_gregorian", "")[:10] >= cutoff]
             else:
                 filtered_records = list(_records)
-
             fc2.caption(f"نمایش **{len(filtered_records)}** از **{len(_records)}** رکورد")
-
             if not filtered_records:
                 st.info(f"در بازه «{selected_range}» رکوردی ثبت نشده.")
             else:
@@ -3413,13 +3657,11 @@ elif selected.startswith("asset_"):
                 hc[7].caption("**✏️**")
                 hc[8].caption("**🗑️**")
                 st.divider()
-
                 _smo_lookup = {}
                 for _r in _records:
                     _fp = _flow_pct_for_record(_r, currency=asset["currency"], data=data)
                     if _fp is not None:
                         _smo_lookup[_r.get("date_gregorian", "")] = _fp
-
                 for r in reversed(sorted(filtered_records,
                                          key=lambda x: (x.get("date_gregorian", ""), x.get("id", "")))):
                     _qty = float(r.get("quantity", 0) or 0)
@@ -3427,14 +3669,12 @@ elif selected.startswith("asset_"):
                     _usd_val = compute_record_usd_value(r, asset, data)
                     _mc_at = get_market_cap_at(asset, r.get("date_gregorian", ""))
                     _ownership = compute_ownership_pct(_qty, _mc_at)
-
                     rc = st.columns([1.5, 1.1, 1.2, 1.3, 1.3, 1.1, 1.0, 0.5, 0.5])
                     rc[0].markdown(f"📅 {r['date_jalali']}")
                     rc[1].markdown(f"**{fmt_qty(_qty)}**")
                     rc[2].markdown(fmt_num(r['unit_price']))
                     rc[3].markdown(f"**{fmt_num(_val)}**")
                     rc[4].markdown(f"${fmt_num(_usd_val, max_dec=2)}" if _usd_val else "—")
-
                     if _ownership is not None:
                         if _ownership >= 1.0:
                             _own_color = "#10b981"
@@ -3448,7 +3688,6 @@ elif selected.startswith("asset_"):
                         )
                     else:
                         rc[5].markdown("—")
-
                     _flow_pct_r = _smo_lookup.get(r.get("date_gregorian", ""))
                     if _flow_pct_r is not None:
                         _fc = "#10b981" if _flow_pct_r > 0 else "#ef4444"
@@ -3458,15 +3697,12 @@ elif selected.startswith("asset_"):
                         )
                     else:
                         rc[6].markdown("—")
-
                     if rc[7].button("✏️", key=f"edit_asset_rec_{r['id']}"):
                         st.session_state[f"edit_open_asset_rec_{r['id']}"] = \
                             not st.session_state.get(f"edit_open_asset_rec_{r['id']}", False)
                     if rc[8].button("🗑️", key=f"del_asset_rec_{r['id']}"):
                         asset["records"] = [x for x in asset["records"] if x["id"] != r["id"]]
                         _save_and_rerun(data)
-
-                    # ---------- فرم ویرایش رکورد ----------
                     if st.session_state.get(f"edit_open_asset_rec_{r['id']}", False):
                         vk = f"v_asset_rec_{r['id']}"
                         fk = f"edit_asset_rec_{r['id']}_v{get_version(vk)}"
@@ -3546,7 +3782,6 @@ elif selected.startswith("asset_"):
                                     bump_version(vk)
                                     _save_and_rerun(data)
 
-        # ---------- حذف دارایی ----------
         with st.expander(f"🗑️ حذف دارایی {asset['name']}"):
             if st.button("حذف کامل دارایی", key=f"del_asset_from_page_{asset['id']}",
                          use_container_width=True):
@@ -3566,6 +3801,10 @@ elif selected == "monthly":
 # ================== 🎯 صفحه پیشنهاد معامله ==================
 elif selected == "trade":
     render_trade_suggestion_page(data, _dark)
+
+# ================== 📤 صفحه خروجی داده‌ها ==================
+elif selected == "export":
+    render_export_page(data)
 
 # ================== ⚙️ صفحه تنظیمات ==================
 elif selected == "settings":
